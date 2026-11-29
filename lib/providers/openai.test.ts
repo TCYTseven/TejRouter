@@ -130,6 +130,31 @@ describe("callChatWith on a Responses API router", () => {
   });
 });
 
+describe("callChatWith cost estimate", () => {
+  it("prices the model named in a header when the body only echoes the routing alias", async () => {
+    const enclave: RouterTarget = {
+      spec: { ...spec, id: "enclave", api: undefined, autoModel: "cyberouter/auto" },
+      apiKey: "k",
+      baseUrl: "https://router.enclave.ai/v1",
+      defaultModel: "cyberouter/auto",
+      fetch: (async () => {
+        const events = [
+          { id: "c1", model: "cyberouter/auto", choices: [{ delta: { content: "Answer: 4" } }] },
+          { id: "c1", model: "cyberouter/auto", choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1000, completion_tokens: 1000 } },
+        ];
+        const body = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
+        return new Response(body, { status: 200, headers: { "content-type": "text/event-stream", "x-routed-model": "openai/gpt-4o-mini" } });
+      }) as typeof fetch,
+    };
+    const r = await callChatWith(enclave, { providerId: "enclave", messages: [{ role: "user", content: "2+2" }] });
+    expect(r.ok).toBe(true);
+    expect(r.servedModel).toBe("openai/gpt-4o-mini");
+    // gpt-4o-mini list price: $0.15 in and $0.60 out per million tokens.
+    expect(r.costUsd).toBeCloseTo(0.00075, 10);
+    expect(r.costSource).toBe("estimated");
+  });
+});
+
 describe("routedModel", () => {
   const spec = { autoModel: "cyberouter/auto", routingModels: ["switchyard"] };
   it("keeps the body's model when it names a real model", () => {
