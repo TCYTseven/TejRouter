@@ -325,11 +325,15 @@ async function bench(flags: Flags): Promise<number> {
     return 0;
   }
 
-  const abort = new AbortController();
+  // Stopping (Ctrl-C or --max-spend) sends nothing new and waits for the calls in flight: they are
+  // already paid for, so their answers are kept and their cost is counted.
+  const stop = new AbortController();
+  let interrupted = false;
   const onInterrupt = () => {
-    if (abort.signal.aborted) process.exit(130);
+    if (stop.signal.aborted) process.exit(130);
+    interrupted = true;
     console.error("\nStopping: waiting for calls in flight, then saving what finished. Press Ctrl-C again to quit now.");
-    abort.abort();
+    stop.abort();
   };
   process.on("SIGINT", onInterrupt);
 
@@ -345,12 +349,12 @@ async function bench(flags: Flags): Promise<number> {
         spent += e.sample.result.costUsd ?? 0;
         if (budget != null && spent >= budget && !overBudget && e.completed < e.totalJobs) {
           overBudget = true;
-          abort.abort();
+          stop.abort();
         }
       } else if (e.type === "error") console.error(`\n${e.message}`);
     },
-    abort.signal,
-    { suites: extra },
+    undefined,
+    { suites: extra, stop: stop.signal },
   );
   progress.done();
   process.off("SIGINT", onInterrupt);
@@ -366,7 +370,7 @@ async function bench(flags: Flags): Promise<number> {
     console.error(`\nStopped at the --max-spend limit of ${usd(budget)}: ${run.samples.length} of ${plan.totalJobs} calls finished and cost ${usd(spent)}.`);
     return 1;
   }
-  return run.aborted && abort.signal.aborted ? 130 : code;
+  return run.aborted && interrupted ? 130 : code;
 }
 
 async function report(flags: Flags, positionals: string[]): Promise<number> {

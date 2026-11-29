@@ -234,6 +234,11 @@ export interface EngineOptions {
   runId?: string;
   /** Task sets that are not built in (see planRun). */
   suites?: BenchSuite[];
+  /**
+   * Stop gently: no new call is started, and the calls in flight finish and are kept.
+   * (The `signal` argument cancels the calls in flight instead and drops them.)
+   */
+  stop?: AbortSignal;
 }
 
 interface Job {
@@ -294,6 +299,9 @@ export async function runBenchWith(
   const gradeReply = opts.grade;
   const wait = opts.sleep ?? sleep;
   const retryBase = opts.retryBaseMs ?? 1000;
+  const stop = opts.stop;
+  // A wait between retries ends on either kind of stop.
+  const halt = signal && stop ? AbortSignal.any([signal, stop]) : (signal ?? stop);
   const safeEmit = (e: BenchEvent) => {
     try {
       emit(e);
@@ -351,9 +359,12 @@ export async function runBenchWith(
         result = syntheticFailure(job, `Runner error: ${e instanceof Error ? e.message : String(e)}`);
       }
       if (result.ok || signal?.aborted || attempts > MAX_RETRIES || !isRetryable(result)) break;
+      // Stopped with retries left: the call was not given its chances, so it is not a router failure either.
+      if (stop?.aborted) return null;
       attemptLog.push({ httpStatus: result.httpStatus, error: (result.error ?? "").slice(0, 300), latencyMs: result.latencyMs });
-      await wait(backoffMs(attempts, result, retryBase), signal);
+      await wait(backoffMs(attempts, result, retryBase), halt);
       if (signal?.aborted) break;
+      if (stop?.aborted) return null;
     }
     // A call cut short by the user's abort is not a router failure: drop it.
     if (signal?.aborted && !result.ok) return null;
@@ -389,6 +400,7 @@ export async function runBenchWith(
       if (!settled) {
         settled = true;
         signal?.removeEventListener("abort", onAbort);
+        stop?.removeEventListener("abort", onAbort);
         resolve();
       }
     };
@@ -397,9 +409,10 @@ export async function runBenchWith(
       if (active === 0) finish();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+    stop?.addEventListener("abort", onAbort, { once: true });
 
     const pump = () => {
-      if (signal?.aborted) queue.length = 0;
+      if (signal?.aborted || stop?.aborted) queue.length = 0;
       for (let i = 0; i < queue.length && active < globalCap; ) {
         const job = queue[i];
         const p = job.arm.providerId;
