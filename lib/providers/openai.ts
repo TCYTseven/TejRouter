@@ -356,13 +356,15 @@ export async function callChatWith(
   const genSeconds = firstTokenAt != null ? (end - firstTokenAt) / 1000 : 0;
   const outputTps =
     usage.completionTokens != null && genSeconds > 0.05 ? usage.completionTokens / genSeconds : null;
-  const estimated = estimateCostUsd(servedModel ?? requestedModel, usage);
+  // Price the model that answered: when the body only echoes a routing alias, a header names it.
+  const routed = routedModel(servedModel, requestedModel, resolved.spec, routingHeaders);
+  const estimated = estimateCostUsd(routed ?? requestedModel, usage);
   const costUsd = reportedCost ?? estimated;
 
   return {
     id: id || `res-${startedAt}`,
     ...base,
-    servedModel: routedModel(servedModel, requestedModel, resolved.spec, routingHeaders),
+    servedModel: routed,
     servedProvider: servedProvider ?? routingHeaders["x-provider"] ?? null,
     ok: true,
     error: null,
