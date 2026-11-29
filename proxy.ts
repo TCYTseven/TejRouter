@@ -15,7 +15,8 @@ export function proxy(request: NextRequest) {
   if (header.startsWith("Basic ")) {
     let decoded = "";
     try {
-      decoded = atob(header.slice(6));
+      // atob gives one character per byte; clients send the credentials as UTF-8, as the challenge below asks.
+      decoded = new TextDecoder().decode(Uint8Array.from(atob(header.slice(6)), (c) => c.charCodeAt(0)));
     } catch {
       decoded = "";
     }
