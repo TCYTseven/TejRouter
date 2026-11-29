@@ -204,6 +204,43 @@ describe("runBench with the simulators", () => {
     expect(run.samples.every((s) => s.result.ok)).toBe(true);
   });
 
+  it("lets calls in flight finish on a gentle stop and starts no more", async () => {
+    const stop = new AbortController();
+    let calls = 0;
+    let callsAfterStop = 0;
+    const call: RunOptions["call"] = (req) =>
+      new Promise((resolve) => {
+        if (stop.signal.aborted) callsAfterStop++;
+        // The first call answers at once; the rest are still in flight when it does.
+        setTimeout(() => resolve(okResult(req, "Answer: 1", { costUsd: 0.01 })), calls++ === 0 ? 1 : 30);
+      });
+    const events: BenchEvent[] = [];
+    const run = await runBench(
+      baseConfig({ arms: [{ providerId: "sim-greedy" }], concurrency: 4 }),
+      (e) => {
+        events.push(e);
+        if (e.type === "sample" && e.completed === 1) stop.abort();
+      },
+      undefined,
+      { call, stop: stop.signal },
+    );
+    expect(calls).toBe(4);
+    expect(callsAfterStop).toBe(0);
+    expect(run.samples).toHaveLength(4);
+    expect(run.samples.every((s) => s.result.ok)).toBe(true);
+    expect(run.aborted).toBe(true);
+    expect(events[events.length - 1]).toMatchObject({ type: "run-end", aborted: true });
+  });
+
+  it("drops a call whose retries were cut off by a gentle stop", async () => {
+    const stop = new AbortController();
+    const call: RunOptions["call"] = async (req) => failResult(req, 429, "HTTP 429: slow down");
+    const sleep: RunOptions["sleep"] = async () => stop.abort();
+    const { run } = await collect(baseConfig({ arms: [{ providerId: "sim-greedy" }], concurrency: 1 }), undefined, { call, sleep, stop: stop.signal });
+    expect(run.samples).toHaveLength(0);
+    expect(run.aborted).toBe(true);
+  });
+
   it("handles an already-aborted signal", async () => {
     const ctrl = new AbortController();
     ctrl.abort();

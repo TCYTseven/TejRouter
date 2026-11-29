@@ -143,6 +143,38 @@ describe("tejrouter bench", () => {
     expect(await tejrouter(...quick, "--max-spend", "lots")).toMatchObject({ code: 2 });
   });
 
+  it("lets calls in flight finish at --max-spend and counts what they cost", async () => {
+    // A router that takes 30, 90, 150 and 210 ms for its first four calls and reports one cent for each.
+    let calls = 0;
+    const reply = [
+      { id: "c1", model: "some/model", choices: [{ delta: { content: "Answer: 4" } }] },
+      { id: "c1", model: "some/model", choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 5, cost: 0.01 } },
+    ];
+    const body = `${reply.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")}data: [DONE]\n\n`;
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) => {
+      const delay = 30 + 60 * calls++;
+      return new Promise<Response>((resolve, reject) => {
+        const t = setTimeout(() => resolve(new Response(body, { headers: { "content-type": "text/event-stream" } })), delay);
+        init.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(new DOMException("This operation was aborted", "AbortError"));
+        });
+      });
+    });
+    Object.assign(process.env, { CUSTOM_ROUTER_API_KEY: "k", CUSTOM_ROUTER_BASE_URL: "https://router.test/v1", CUSTOM_ROUTER_MODEL: "some/model" });
+    try {
+      const r = await tejrouter("bench", "--routers", "custom", "--suites", "trivial", "--concurrency", "4", "--max-spend", "0.01", "--json");
+      expect(r.code).toBe(1);
+      // The first call reaches the limit; the three already sent are paid for, so they are kept and counted.
+      expect(calls).toBe(4);
+      expect(JSON.parse(r.out)).toMatchObject({ calls: 4, aborted: true });
+      expect(r.err).toContain("4 of 10 calls finished and cost $0.0400");
+    } finally {
+      vi.unstubAllGlobals();
+      for (const k of ["CUSTOM_ROUTER_API_KEY", "CUSTOM_ROUTER_BASE_URL", "CUSTOM_ROUTER_MODEL"]) delete process.env[k];
+    }
+  });
+
   it("runs your own tasks and names the run after the file", async () => {
     writeFileSync(file("mine.jsonl"), '{"prompt": "What is 2+2?", "expected": 4}\n{"prompt": "Capital of France?", "expected": "Paris"}\n');
     const r = await tejrouter("bench", ...SIMS, "--tasks", file("mine.jsonl"), "--json");
