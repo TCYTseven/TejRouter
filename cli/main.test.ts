@@ -116,6 +116,21 @@ describe("tejrouter bench", () => {
     expect((await tejrouter("compare", file("run.json"))).code).toBe(2);
   });
 
+  it("reads --max-drop as points, also when it is 1 or less", async () => {
+    // One more wrong answer for one router: a drop of 12.5 points on 8 tasks, too few for the test to call it clear.
+    const worse = JSON.parse(readFileSync(file("run.json"), "utf8"));
+    const flipped = worse.samples.find((s: { grade: { correct: boolean } }) => s.grade.correct);
+    flipped.grade = { ...flipped.grade, correct: false, score: 0 };
+    writeFileSync(file("worse.json"), JSON.stringify(worse));
+    const compare = (drop: string) => tejrouter("compare", file("run.json"), file("worse.json"), "--max-drop", drop);
+    expect((await compare("20")).code).toBe(0);
+    expect(await compare("5")).toMatchObject({ code: 1, out: expect.stringContaining("more than the allowed 5.0 points") });
+    expect(await compare("1")).toMatchObject({ code: 1, out: expect.stringContaining("more than the allowed 1.0 points") });
+    expect(await compare("0.5")).toMatchObject({ code: 1, out: expect.stringContaining("more than the allowed 0.5 points") });
+    expect((await compare("5%")).code).toBe(1);
+    expect(await compare("101")).toMatchObject({ code: 2, err: expect.stringContaining("--max-drop must be a number of points from 0 to 100") });
+  });
+
   it("stops at --max-spend, reports what finished and exits 1", async () => {
     const r = await tejrouter("bench", ...SIMS, "--suites", "math,reasoning", "--concurrency", "1", "--max-spend", "0.000001", "--json");
     expect(r.code).toBe(1);

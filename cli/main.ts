@@ -125,12 +125,22 @@ function number(flags: Flags, name: keyof Flags & string, opts: { int?: boolean;
 }
 
 /** "80", "80%" and "0.8" all mean 80%. */
-function fraction(flags: Flags, name: "fail-under" | "max-drop"): number | undefined {
+function fraction(flags: Flags, name: "fail-under"): number | undefined {
   const raw = flags[name];
   if (raw === undefined) return undefined;
   const n = Number(raw.trim().replace(/%$/, ""));
   if (!Number.isFinite(n) || n < 0 || n > 100) throw new UsageError(`--${name} must be a percentage from 0 to 100, got "${raw}".`);
   return n > 1 || raw.includes("%") ? n / 100 : n;
+}
+
+/** A drop is always in points: "1" is one point, not 100%, so a small limit is not read as a share. */
+function points(flags: Flags, name: "max-drop"): number | undefined {
+  const raw = flags[name];
+  if (raw === undefined) return undefined;
+  const text = raw.trim().replace(/%$/, "");
+  const n = Number(text);
+  if (!text || !Number.isFinite(n) || n < 0 || n > 100) throw new UsageError(`--${name} must be a number of points from 0 to 100, got "${raw}".`);
+  return n / 100;
 }
 
 /** Load .env.local, then .env, without overriding variables that are already set. */
@@ -195,7 +205,7 @@ function gateOptions(flags: Flags, hasBaseline: boolean): GateOptions {
   for (const name of ["max-drop", "max-cost-increase"] as const) {
     if (flags[name] !== undefined && !hasBaseline) throw new UsageError(`--${name} compares with an earlier run, so it needs --baseline <run>.`);
   }
-  return { failUnder: fraction(flags, "fail-under"), maxDrop: fraction(flags, "max-drop"), ...(rise != null ? { maxCostIncrease: rise / 100 } : {}) };
+  return { failUnder: fraction(flags, "fail-under"), maxDrop: points(flags, "max-drop"), ...(rise != null ? { maxCostIncrease: rise / 100 } : {}) };
 }
 
 /** Analyse a run, apply the checks, print and write the outputs. Returns the exit code. */
