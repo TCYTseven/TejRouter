@@ -456,6 +456,17 @@ describe("a 400 or 422", () => {
     ["a model that does not exist, in few words", (res) => sendJson(res, 400, { error: { message: "Model Not Exist", type: "invalid_request_error", code: "invalid_request_error" } })],
     ["an unsupported model", (res) => sendJson(res, 422, { detail: "Unsupported model: openai/gpt-4o-mini" })],
     ["a model that was removed, in plain text", (res) => void res.writeHead(400, { "content-type": "text/plain" }).end("Model `x` has been removed")],
+    ["a context limit, in Anthropic's words", (res) => sendJson(res, 400, { type: "error", error: { type: "invalid_request_error", message: "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length or `max_tokens` and try again" } })],
+    ["an error in a list", (res) => sendJson(res, 400, [{ error: { code: 400, message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).", status: "INVALID_ARGUMENT" } }])],
+    ["a prompt of too many tokens", (res) => sendJson(res, 422, { error: "Input validation error: `inputs` must have less than 4096 tokens. Given: 5000", error_type: "validation" })],
+    ["a reply that no longer fits", (res) => sendJson(res, 422, { error: "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 512 `max_new_tokens`" })],
+    ["a prompt longer than the model length", (res) => sendJson(res, 400, { object: "error", message: "The decoder prompt (length 5000) is longer than the maximum model length of 4096.", code: 400 })],
+    ["too many tokens", (res) => sendJson(res, 400, { message: "too many tokens: total number of tokens in the prompt cannot exceed 4081" })],
+    ["an invalid model identifier", (res) => sendJson(res, 400, { error: { message: "The provided model identifier is invalid.", code: "400" } })],
+    ["a model that needs another plan", (res) => sendJson(res, 400, { error: { message: "Invocation of model ID acme.large-v1:0 with on-demand throughput isn\u2019t supported." } })],
+    ["a model for another endpoint", (res) => sendJson(res, 400, { error: { message: "The chatCompletion operation does not work with the specified model, acme-codex.", code: "OperationNotSupported" } })],
+    ["a model without a provider", (res) => sendJson(res, 400, { error: { message: "LLM Provider NOT provided. Pass in the LLM provider you are trying to call. You passed model=foo", code: "400" } })],
+    ["a model named only by where the error is", (res) => sendJson(res, 422, { detail: [{ type: "value_error", loc: ["body", "model"], msg: "Value error, 'foo' cannot be used" }] })],
     ["the same inside a 200 reply", (res) => sendJson(res, 200, { error: { ...tooLong, code: 400 } })],
     ["the same inside a 200 reply, with only its code in words", (res) => sendJson(res, 200, { error: tooLong })],
     ["the same as the first event of a stream", (res) => sendStream(res, [event({ error: { ...tooLong, code: 400 } })])],
@@ -514,6 +525,9 @@ describe("a 400 or 422", () => {
   it.each([
     ["a refusal with the prompt next to it", { error: { message: "Content policy violation", code: "content_policy_violation", input: aboutModels } }],
     ["a validation error that lists the input", { detail: [{ type: "less_than_equal", loc: ["body", "top_p"], msg: "Input should be at most 1", input: { messages: [aboutModels] } }] }],
+    ["a refusal with the prompt in its message", { error: { message: `Your request was blocked by the content policy: "${aboutModels}"`, type: "invalid_request_error", code: "content_policy_violation" } }],
+    ["a refusal in a single sentence", { error: `Violated guardrail policy: ${aboutModels}` }],
+    ["a message that lists the input", { object: "error", message: `[{'type': 'less_than_equal', 'loc': ('body', 'top_p'), 'msg': 'Input should be at most 1', 'input': {'messages': [{'role': 'user', 'content': '${aboutModels}'}]}}]`, code: 400 }],
     ["a provider's error that repeats the input", { error: { message: "Provider returned error", code: 400, metadata: { raw: JSON.stringify({ error: { message: "Flagged", input: aboutModels } }) } } }],
   ])("is not taken for one about the model because the prompt speaks of models: %s", async (_name, said) => {
     const up = await upstream((res) => sendJson(res, 400, said));
@@ -522,6 +536,40 @@ describe("a 400 or 422", () => {
     const res = await ask({ messages: [{ role: "user", content: aboutModels }] });
     expect([res.status, await res.json()]).toEqual([400, said]);
     expect(spare.seen).toHaveLength(0);
+  });
+
+  const flagged = { message: "Invalid prompt: your prompt was flagged as potentially violating our usage policy.", type: "invalid_request_error", param: null, code: "invalid_prompt" };
+  const refusals: [string, Answer, string?][] = [
+    ["in a 200 reply", (res) => sendJson(res, 200, { error: flagged })],
+    ["as the first event of a stream", (res) => sendStream(res, [event({ error: flagged })])],
+    ["by a content filter", (res) => sendStream(res, [event({ error: { message: "The response was filtered.", code: "content_filter", param: "prompt" } })])],
+    ["for a wrong parameter, with only its type in words", (res) => sendJson(res, 200, { error: { message: "`top_p` must be at most 1", type: "invalid_request_error" } })],
+    ["on a Responses API router", (res) => sendStream(res, [event({ type: "response.failed", response: { status: "failed", error: { code: "invalid_prompt", message: flagged.message } } })]), "ramp"],
+  ];
+  it.each(refusals)("is what a refusal %s counts as, without a number in it", async (_name, answer, id = "openrouter") => {
+    const up = await upstream(answer);
+    const spare = await upstream(ok("never"));
+    const { ask, gateway } = gatewayOver({ [id]: routerAt(id, up.url), requesty: routerAt("requesty", spare.url) }, { routes: routesTo(`${id}=small`, B) });
+    for (let i = 0; i < 4; i++) expect((await ask({ stream: true })).status).toBe(400);
+    expect(spare.seen).toHaveLength(0);
+    expect(gateway.status().coolingDown).toEqual([]);
+  });
+
+  const accounts: [string, object][] = [
+    ["a key that is not valid", [{ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT" } }]],
+    ["an incorrect key", { code: "Client specified an invalid argument", error: "Incorrect API key provided: xa***ab." }],
+    ["a spent budget", { error: { message: "Budget has been exceeded! Current cost: 10.2, Max budget: 10.0", type: "budget_exceeded", code: "400" } }],
+    ["an empty account", { type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the API. Please go to Plans & Billing." } }],
+  ];
+  it.each(accounts)("is a failure of the target when it is about %s", async (_name, said) => {
+    const up = await upstream((res) => sendJson(res, 400, said));
+    const spare = await upstream(ok("saved"));
+    const { ask, records, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url), requesty: routerAt("requesty", spare.url) });
+    for (let i = 0; i < 3; i++) expect((await ask({})).headers.get("x-tejrouter-target")).toBe(B);
+    expect(records[0].failed).toMatchObject([{ target: A, status: 400 }]);
+    expect(gateway.status().coolingDown).toMatchObject([{ target: A }]);
+    // Whoever calls cannot do anything about the account, so it is not their 400.
+    expect((await ask({ model: A })).status).toBe(502);
   });
 
   it("closes the call when it is the first event of a stream that stays open", async () => {
@@ -965,7 +1013,7 @@ describe("callers", () => {
       ["a validation error", (res) => sendJson(res, 422, { detail: JSON.parse(told) }), 422, "HTTP 422"],
       ["a server error", (res) => sendJson(res, 500, { error: { message: `Could not parse ${JSON.stringify(secret)}`, code: 500 } }), 502, "HTTP 500"],
       ["an error in a 200 reply", (res) => sendJson(res, 200, { error: { message: `Could not parse ${secret}`, code: 503, type: "overloaded" } }), 502, "error 503 overloaded"],
-      ["an error in the middle of a stream", (res) => sendStream(res, [event(chunk({ content: "a" })), event({ error: { message: `Flagged: ${secret}` } })]), 200, "error"],
+      ["an error in the middle of a stream", (res) => sendStream(res, [event(chunk({ content: "a" })), event({ error: { message: `Could not go on: ${secret}` } })]), 200, "error"],
     ];
     it.each(quoting)("stay out of the log on %s, but reach the caller", async (_name, answer, status, brief) => {
       const up = await upstream(answer);
@@ -991,6 +1039,15 @@ describe("callers", () => {
       ["a file name", { role: "user", content: [{ type: "file", file: { filename: "john-doe-hiv-results.pdf", file_data: "data:application/pdf;base64,AAAA" } }] }, "Could not read john-doe-hiv-results.pdf"],
       ["what a function was called with", { role: "assistant", content: null, function_call: { name: "find", arguments: '{"patient":"john-doe-hiv"}' } }, 'Bad arguments {"patient":"john-doe-hiv"}'],
       ["reasoning that is sent back", { role: "assistant", content: "ok", reasoning_content: "The patient john-doe-hiv is ill" }, "Unexpected reasoning: The patient john-doe-hiv is ill"],
+      ["text that starts like a data link", { role: "user", content: "data: john-doe-hiv since 2019" }, "Flagged: data: john-doe-hiv since 2019"],
+      ["a pasted table", { role: "user", content: [{ type: "text", text: "data:\nname,age\njohn-doe-hiv,44" }] }, "Flagged: name,age john-doe-hiv,44"],
+      ["a number", { role: "user", content: 4111111111111111 }, "Input should be a valid string, got 4111111111111111"],
+      ["the name of a field", { role: "user", content: { "john-doe-hiv since 2019": true } }, "Unknown field john-doe-hiv since 2019"],
+      ["a role that is none", { role: "patient john-doe-hiv is ill", content: "x" }, "Invalid value: 'patient john-doe-hiv is ill'"],
+      ["text with HTML escapes", { role: "user", content: "What is John's \"HIV\" status?" }, "Flagged: What is John&#39;s &quot;HIV&quot; status?"],
+      ["a few words of Chinese", { role: "user", content: "患者张三确诊患有癌症请写信给他的家人说明情况" }, "Input contains blocked words: 张三确诊患有癌症"],
+      ["a very short Chinese prompt", { role: "user", content: "自杀" }, "输入包含敏感词：自杀"],
+      ["a quote that the log would cut off", { role: "user", content: "john-doe-hiv since 2019" }, `${"x ".repeat(145)}john-doe-hiv since 2019`],
       ["text behind escapes", { role: "user", content: "Пациент Иван Петров болен" }, "Bad input: john-doe-hiv \\u041f\\u0430\\u0446\\u0438\\u0435\\u043d\\u0442 \\u0418\\u0432\\u0430\\u043d \\u041f\\u0435\\u0442\\u0440\\u043e\\u0432"],
     ];
     it.each(elsewhere)("are found in %s", async (_name, message, said) => {

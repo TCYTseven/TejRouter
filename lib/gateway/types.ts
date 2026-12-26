@@ -13,7 +13,7 @@ export type RouteReason = "recognised" | "named" | "default" | "pinned";
 export interface FailedAttempt {
   target: string;
   status: number | null;
-  /** Without --record, a router's message that may repeat part of the prompt is left out. */
+  /** Without --record, a router's message that seems to repeat part of the prompt is left out. */
   error: string;
   latencyMs: number;
 }
@@ -32,7 +32,7 @@ export interface TrafficRecord {
   ok: boolean;
   /** Status sent to the caller. */
   status: number;
-  /** Like the errors in `failed`, never part of the prompt without --record. */
+  /** As in `failed`: without --record, a message that seems to repeat part of the prompt is left out. */
   error?: string;
   /** The caller hung up before the reply was complete. */
   cancelled?: boolean;

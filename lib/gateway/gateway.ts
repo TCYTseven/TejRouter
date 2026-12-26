@@ -119,6 +119,8 @@ interface Problem {
   error: string;
   /** The error without the router's own words, when it has some: they may quote the prompt. */
   brief?: string;
+  /** Those words, further than `error` shows them: a quote may start just before the cut. */
+  said?: string;
   /** How long the target asks to be left alone, at most a minute. */
   restMs?: number;
 }
@@ -133,28 +135,47 @@ interface Refusal {
 
 const isBadRequest = (status: number | null): status is 400 | 422 => status === 400 || status === 422;
 
-/** Says that a model does not exist (any more), or that the prompt is longer than it can take. */
-const ABOUT_TARGET =
-  /not a valid model|(invalid|unknown|unsupported|no such)[ _]model|model[ _]not[ _](found|available|supported)|model\b.{0,100}\b(not exist|not found|not available|not supported|decommissioned|deprecated|retired|removed)|context[ _](length|window|size)|(prompt|input) is too long|maximum prompt length|input token count/i;
+/** What a 400 can be about, by the words routers use for it. The first match counts. */
+const ABOUT = {
+  /** What the prompt says. Another router should not be asked the same thing. */
+  prompt: /content[ _-]?(policy|filter|management)|(usage|safety) polic|policy[ _]violation|invalid[ _]prompt|guardrail|moderation|flagged/i,
+  /** The key or the credits this router was called with, which the caller cannot do anything about. */
+  account: /api[ _]key (is )?(not valid|invalid)|(invalid|incorrect)[ _](x-)?api[ _-]?key|credit balance is too low|budget[ _](has been )?exceeded|insufficient[ _](quota|credits|balance)/i,
+  /** The model, which the routes chose: it does not exist (any more), or the prompt is longer than it can take. */
+  target: new RegExp(
+    [
+      "not a valid model|(invalid|unknown|unsupported|no such)[ _]model|model[ _]not[ _](found|available|supported)",
+      "model\\b.{0,100}\\b(not exist|not found|not available|not supported|isn.t supported|decommissioned|deprecated|retired|removed)",
+      "model identifier is invalid|not work with the specified model|llm provider not provided",
+      "context[ _](length|window|size|limit)|(prompt|input) is too long|maximum (prompt|model) length|input token count|too many tokens",
+      "must have less than \\d+ tokens|inputs\\W+tokens\\b.{0,40}\\bmust be",
+    ].join("|"),
+    "i",
+  ),
+};
 
-/**
- * Whether an error, or the body it came in, is about the model the routes chose. Only what the router says
- * itself counts: the rest of a body may repeat the prompt, and that can be about models too.
- */
-function aboutTarget(e: any): boolean {
+/** What the router says itself in an error, or in the body it came in. The rest may repeat the prompt, which can be about models too. */
+function saidIn(e: any): string {
   if (typeof e === "string") {
     try {
       const inside = JSON.parse(e);
-      if (typeof inside === "object") return aboutTarget(inside);
+      if (typeof inside === "object") return saidIn(inside);
     } catch {
       // Not JSON: the text itself is the message.
     }
-    return ABOUT_TARGET.test(e);
+    // Validation errors of Python servers go on with the input they are about.
+    return e.replace(/['"]input['"]\s*:[^]*/, "");
   }
-  if (!e || typeof e !== "object") return false;
-  if (e.param === "model") return true;
-  const own = [e.code, e.type, e.message].filter((v) => typeof v === "string").join(" ");
-  return ABOUT_TARGET.test(own) || [e.error, e.detail, e.metadata?.raw].some(aboutTarget);
+  if (Array.isArray(e)) return e.map(saidIn).join("\n");
+  if (!e || typeof e !== "object") return "";
+  const field = e.param ?? (Array.isArray(e.loc) ? e.loc.at(-1) : null);
+  const own = [e.code, e.type, e.message, e.msg].filter((v) => typeof v === "string").map((v) => v.replace(/['"]input['"]\s*:[^]*/, ""));
+  return [field === "model" ? "invalid model" : "", ...own, ...[e.error, e.detail, e.metadata?.raw].map(saidIn)].join("\n");
+}
+
+function aboutWhat(e: any): keyof typeof ABOUT | null {
+  const said = saidIn(e);
+  return (["prompt", "account", "target"] as const).find((what) => ABOUT[what].test(said)) ?? null;
 }
 
 /** Adds the kind of error to a brief, which routers give as a code or type such as "invalid_request_error". */
@@ -163,14 +184,20 @@ function briefly(what: string, e: any): string {
   return kind ? `${what} ${kind}` : what;
 }
 
+/** A router's words, cut to a length that fits in a log. */
+const inWords = (said: string) => ({ error: clip(said), said: said.slice(0, 500) });
+
 /** The error a router reported inside a 200 reply or a stream, or null. */
 function errorIn(reply: any, mask: Mask): Problem | null {
   const e = reply?.error ?? reply?.choices?.[0]?.error;
   if (!e) return null;
   const code = Number(e.code ?? e.status);
   const said = asText(e.message ?? e, Infinity) ?? "unknown error";
-  const status = code >= 400 && code <= 599 ? code : /rate.?limit/i.test(`${e.code} ${e.type}`) ? 429 : aboutTarget(e) ? 400 : null;
-  return { status, error: clip(mask(said)), brief: briefly(status ? `error ${status}` : "error", e) };
+  const kind = `${e.code} ${e.type}`;
+  const about = aboutWhat(e);
+  const isRefusal = about === "prompt" || about === "target" || (about === null && /invalid_request/i.test(kind));
+  const status = code >= 400 && code <= 599 ? code : /rate.?limit/i.test(kind) ? 429 : isRefusal ? 400 : null;
+  return { status, ...inWords(mask(said)), brief: briefly(status ? `error ${status}` : "error", e) };
 }
 
 /** What a failed HTTP reply says, without the markup of an error page. */
@@ -179,21 +206,29 @@ function httpError(status: number, text: string): Problem {
   let body: any = null;
   try {
     body = JSON.parse(text);
+    // Google puts its errors in a list.
+    if (Array.isArray(body) && body.length === 1) body = body[0];
     said = asText(body?.error?.message ?? body?.error ?? body?.message ?? body?.detail, Infinity) ?? JSON.stringify(body);
   } catch {
     // Not JSON: the text itself is the message.
   }
-  return { status, error: `HTTP ${status}${said ? `: ${clip(said)}` : ""}`, brief: briefly(`HTTP ${status}`, body?.error ?? body) };
+  return { status, ...inWords(`HTTP ${status}${said ? `: ${said}` : ""}`), brief: briefly(`HTTP ${status}`, body?.error ?? body) };
 }
 
 /** An error that shares this many letters and digits in a row with the prompt is quoting it. */
 const QUOTE_LENGTH = 12;
+/** The same for writing where a character is a word or most of one. */
+const DENSE_QUOTE_LENGTH = 4;
+const DENSE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const ALL_DENSE = new RegExp(`^${DENSE.source}+$`, "u");
 /** Looking through a longer prompt would hold up every other request. */
 const MAX_SEARCHED_CHARS = 250_000;
 
-/** The words of a text, the same whether or not it was put in JSON on the way. */
+/** The words of a text, the same whether or not it was put in JSON or HTML on the way. */
 function wordsOf(text: string): string[] {
-  const plain = text.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))).replace(/\\[nrt]/g, " ");
+  const plain = text
+    .replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\[nrt]|&(?:#\d+|#x[0-9a-f]+|[a-z]+);/gi, " ");
   return plain.match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 
@@ -204,11 +239,15 @@ function quoteFinder(messages: unknown[]): (error: string) => boolean {
   const prepare = () => {
     const texts = stringsIn(messages);
     if (texts.reduce((n, t) => n + t.length, 0) > MAX_SEARCHED_CHARS) return null;
-    const parts = texts.map(wordsOf).map((words) => ({ words, length: words.join("").length }));
+    const parts = texts.map(wordsOf).map((words) => {
+      const letters = words.join("");
+      const dense = DENSE.test(letters);
+      return { words, letters, isLong: letters.length >= (dense ? DENSE_QUOTE_LENGTH : QUOTE_LENGTH), isShort: letters.length > (dense ? 1 : 3) };
+    });
     return {
-      long: parts.filter((p) => p.length >= QUOTE_LENGTH).map((p) => p.words.join("")),
+      long: parts.filter((p) => p.isLong).map((p) => p.letters),
       // A short text has to be there as a whole and on its own. One of a few letters would be found in any error.
-      short: parts.filter((p) => p.length < QUOTE_LENGTH && p.length > 3).map((p) => new RegExp(`(?<![a-z0-9])${p.words.join(" ")}(?![a-z0-9])`, "i")),
+      short: parts.filter((p) => p.isShort && p.letters.length < QUOTE_LENGTH).map((p) => new RegExp(`(?<![a-z0-9])${p.words.join(" ")}(?![a-z0-9])`, "i")),
     };
   };
   return (error) => {
@@ -217,9 +256,10 @@ function quoteFinder(messages: unknown[]): (error: string) => boolean {
     const words = wordsOf(error);
     const [spaced, said] = [words.join(" "), words.join("")];
     if (prompt.short.some((text) => text.test(spaced))) return true;
-    for (let i = 0; i + QUOTE_LENGTH <= said.length; i++) {
-      const piece = said.slice(i, i + QUOTE_LENGTH);
-      if (prompt.long.some((text) => text.includes(piece))) return true;
+    for (let i = 0; i < said.length; i++) {
+      const length = ALL_DENSE.test(said.slice(i, i + DENSE_QUOTE_LENGTH)) ? DENSE_QUOTE_LENGTH : QUOTE_LENGTH;
+      const piece = said.slice(i, i + length);
+      if (piece.length === length && prompt.long.some((text) => text.includes(piece))) return true;
     }
     return false;
   };
@@ -318,7 +358,7 @@ class UpstreamCall {
 }
 
 /** Another target may answer. `skipped` ones were never called: they are not set up, or cannot take this request. */
-type Failed = Problem & { type: "failed"; skipped?: "setup" | "request"; refusal?: Refusal };
+type Failed = Problem & { type: "failed"; skipped?: "setup" | "request"; refusal?: Refusal; outOfOrder?: boolean };
 /** The router says the request itself is wrong, so another target would not help. */
 type Refused = Problem & { type: "refused"; refusal: Refusal };
 
@@ -330,14 +370,16 @@ type Outcome =
 
 /**
  * What an error means for the request. A 400 or 422 says that the request is wrong, and goes back to the
- * caller. But the routes chose the model, not the caller: when the error is about the model or the length
- * of its context, the next target may well answer.
+ * caller. But the caller chose neither the model nor the router's account: when the error is about one of
+ * those, the next target may well answer.
  */
 function judge(problem: Problem, sent: Omit<Refusal, "status">, pinned: boolean): Failed | Refused {
   const { status } = problem;
   if (!isBadRequest(status)) return { type: "failed", ...problem };
+  const about = aboutWhat(sent.text);
+  if (about === "account") return { type: "failed", ...problem, outOfOrder: true };
   const refusal = { status, ...sent };
-  return !pinned && aboutTarget(sent.text) ? { type: "failed", ...problem, refusal } : { type: "refused", ...problem, refusal };
+  return !pinned && about === "target" ? { type: "failed", ...problem, refusal } : { type: "refused", ...problem, refusal };
 }
 
 /** The same for an error inside a reply that did not fail as such. */
@@ -362,9 +404,9 @@ export function createGateway(opts: GatewayOptions): Gateway {
     return { requests, answered, spentUsd, maxSpendUsd: opts.maxSpendUsd ?? null, coolingDown };
   }
 
-  function noteFailure(name: string, failure: Problem): void {
+  function noteFailure(name: string, failure: Problem & { outOfOrder?: boolean }): void {
     // The target works: it is this request that it cannot take.
-    if (isBadRequest(failure.status)) return;
+    if (isBadRequest(failure.status) && !failure.outOfOrder) return;
     const h = health.get(name) ?? { failures: 0, restUntil: 0, restedAt: 0 };
     const rest = (ms: number) => {
       h.restUntil = Math.max(h.restUntil, now() + ms);
@@ -572,7 +614,7 @@ export function createGateway(opts: GatewayOptions): Gateway {
 
       const quotes = quoteFinder(messages);
       /** An error as the log may have it: with the prompt in it only when prompts are recorded. */
-      const forLog = ({ error, brief }: Problem) => (opts.record || !brief || !quotes(error) ? error : `${brief} (message left out: it may repeat part of the prompt)`);
+      const forLog = ({ error, brief, said }: Problem) => (opts.record || !brief || !quotes(said ?? error) ? error : `${brief} (message left out: it may repeat part of the prompt)`);
       const headersFor = (from: Headers) => {
         const headers = new Headers(routeHeaders(record));
         for (const h of ["x-request-id", "x-tejrouter-ignored"]) {

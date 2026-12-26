@@ -33,14 +33,16 @@ export function messageTexts(messages: unknown[]): string[] {
     .filter((t): t is string => typeof t === "string");
 }
 
-/** Fields of a message that hold a word of the protocol or a file's bytes. */
+/** Fields of a message that hold a word of the protocol or a file's bytes, unless there is a space in them. */
 const NOT_WRITTEN = new Set(["role", "type", "detail", "format", "data"]);
+const DATA_URL = /^data:[\w.+-]+\/[\w.+-]+[;,]/i;
 
 /** Everything in the messages that someone may have written: texts, links, file names and what tools were called with. */
-export function stringsIn(value: unknown): string[] {
-  if (typeof value === "string") return value.startsWith("data:") ? [] : [value];
+export function stringsIn(value: unknown, field = ""): string[] {
+  if (typeof value === "number") return [String(value)];
+  if (typeof value === "string") return DATA_URL.test(value) || (NOT_WRITTEN.has(field) && !/\s/.test(value)) ? [] : [value];
   if (!value || typeof value !== "object") return [];
-  return Object.entries(value).flatMap(([key, v]) => (NOT_WRITTEN.has(key) ? [] : stringsIn(v)));
+  return Object.entries(value).flatMap(([key, v]) => [...(/\s/.test(key) ? [key] : []), ...stringsIn(v, key)]);
 }
 
 const ROLES: Record<string, ChatMessage["role"]> = { system: "system", developer: "system", user: "user", assistant: "assistant" };
