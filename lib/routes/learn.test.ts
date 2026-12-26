@@ -259,6 +259,15 @@ describe("learnRoutes", () => {
     expect(learnRoutes(fakeRun(arms, { n: 80, kinds: ["support", "sql"] }), { prefer: "speed" }).report.strategy).toBe("by-kind");
   });
 
+  it("counts slow calls that are normal for a model", () => {
+    // A reasoning model that takes its time on 4 of 10 prompts of one kind.
+    const arms: FakeArm[] = [
+      { target: "openrouter=a", p: () => 1, latencyMs: (kind, i) => (kind === "support" ? 3600 : i % 5 < 2 ? 14_000 : 1200) + i },
+      { target: "requesty=b", p: () => 1, latencyMs: (kind, i) => (kind === "support" ? 3000 : i % 5 < 2 ? 6000 : 2500) + i },
+    ];
+    expect(learnRoutes(fakeRun(arms, { n: 100, kinds: ["support", "sql"] }), { prefer: "speed" }).report.strategy).toBe("single");
+  });
+
   it("does not split for a time saving that may be chance", () => {
     // Each is a little faster on one kind. What saves time on average is that four slow calls more hit one of them than the other.
     const arms: FakeArm[] = [

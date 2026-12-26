@@ -168,6 +168,8 @@ export interface CallOptions {
   noModelMessage?: string;
   /** Rewrites a transport error (the browser reports CORS refusals as a bare TypeError). */
   describeNetworkError?: (message: string) => string;
+  /** Gets the error a router reports inside a 200 reply or a stream, as it sent it. */
+  onRouterError?: (error: unknown) => void;
 }
 
 /** Everything needed to call one router. Built from env vars on the server or from a browser key. */
@@ -272,8 +274,13 @@ export async function callChatWith(
     reportedCost = r.cost ?? reportedCost;
   };
 
+  const routerError = (error: any, fallback: string) => {
+    opts.onRouterError?.(error);
+    return new Error(asText(error) ?? fallback);
+  };
+
   const handleChat = (json: any) => {
-    if (json.error) throw new Error(asText(json.error) ?? "stream error");
+    if (json.error) throw routerError(json.error, "stream error");
     id ||= typeof json.id === "string" ? json.id : "";
     servedModel = asText(json.model) ?? servedModel;
     servedProvider = asText(json.provider) ?? servedProvider;
@@ -292,7 +299,7 @@ export async function callChatWith(
     servedModel = asText(r.model) ?? servedModel;
     servedProvider = asText(r.provider) ?? servedProvider;
     if (r.usage) takeUsage(r.usage);
-    if (r.status === "failed") throw new Error(asText(r.error) ?? "the router reported a failed response");
+    if (r.status === "failed") throw routerError(r.error, "the router reported a failed response");
     if (r.status === "completed") finishReason = "stop";
     if (r.status === "incomplete") {
       const why = asText(r.incomplete_details?.reason) ?? "incomplete";
@@ -302,7 +309,7 @@ export async function callChatWith(
   const handleResponses = (json: any) => {
     const type: string = typeof json.type === "string" ? json.type : "";
     servedProvider = asText(json.provider) ?? servedProvider;
-    if (type === "error") throw new Error(asText(json.error) ?? asText(json.message) ?? "stream error");
+    if (type === "error") throw routerError(json.error ?? { ...json, type: null }, "stream error");
     if (type === "response.output_text.delta" || type === "response.refusal.delta") {
       if (typeof json.delta === "string") onText(json.delta);
       return;
@@ -311,7 +318,7 @@ export async function callChatWith(
       if (json.response) takeResponse(json.response);
       return;
     }
-    if (json.error && !json.output) throw new Error(asText(json.error) ?? "stream error");
+    if (json.error && !json.output) throw routerError(json.error, "stream error");
     // A whole response object (the router ignored stream: true).
     if (json.object === "response" || Array.isArray(json.output)) {
       if (!text) onText(responseText(json));

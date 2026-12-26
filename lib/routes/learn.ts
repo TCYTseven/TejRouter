@@ -2,7 +2,7 @@ import { getTask } from "@/lib/bench/suites";
 import type { BenchArm, BenchRun } from "@/lib/bench/types";
 import { formatMs, formatPercent, formatUsd } from "@/lib/client/format";
 import { getProviderSpec } from "@/lib/providers/registry";
-import { deriveSeed, mean, median, pairedBootstrapMeanDiff } from "@/lib/stats";
+import { deriveSeed, mean, median, pairedBootstrapMeanDiff, quantile } from "@/lib/stats";
 import { ClassifierTrainer, classify, promptFolds } from "./classify";
 import { formatTarget } from "./targets";
 import { kindOf, promptText } from "./text";
@@ -32,8 +32,12 @@ const FEW_TASKS = 50;
 const DEFAULT_MAX_LOSS = 0.02;
 /** Splitting by kind has to be at least this much cheaper or faster than one target for everything. */
 const MIN_SAVING = 0.1;
-/** A call counts for at most this many times what is typical, so that those that hung do not decide which arm is faster. */
+/**
+ * A call counts for at most this many times what is typical, or for what this share of the calls stay below if that is
+ * more, so that those that hung do not decide which arm is faster, and those of a model that is often slow still count.
+ */
 const SLOW_CALL = 3;
+const SLOW_SHARE = 0.85;
 /** How sure it has to be that the accuracy given up for that stays within the limit. */
 const SURE = 0.8;
 
@@ -346,9 +350,9 @@ interface Trial {
 /** The time that sending each task to its own arm takes, as a share of what `alone` takes, over the tasks both answered. */
 function timeSaved(rows: TaskRow[], sent: number[], alone: number, seed: number): { ratio: number | null; sure: boolean } {
   const secondSlowest = rows[0].outcomes.map((_, arm) => rows.flatMap((r) => r.outcomes[arm].latencies).sort((a, b) => b - a)[1] ?? Infinity);
-  // What is typical for each arm on each kind of task.
-  const typical = new Map([...groupByKind(rows)].map(([kind, set]) => [kind, rows[0].outcomes.map((_, arm) => median(set.flatMap((r) => r.outcomes[arm].latencies)))]));
-  const time = (row: TaskRow, arm: number) => mean(row.outcomes[arm].latencies.map((ms) => Math.min(ms, SLOW_CALL * typical.get(row.kind)![arm], secondSlowest[arm])));
+  const cap = (latencies: number[], arm: number) => Math.min(Math.max(SLOW_CALL * median(latencies), quantile(latencies, SLOW_SHARE)), secondSlowest[arm]);
+  const caps = new Map([...groupByKind(rows)].map(([kind, set]) => [kind, rows[0].outcomes.map((_, arm) => cap(set.flatMap((r) => r.outcomes[arm].latencies), arm))]));
+  const time = (row: TaskRow, arm: number) => mean(row.outcomes[arm].latencies.map((ms) => Math.min(ms, caps.get(row.kind)![arm])));
   const timed = rows.map((row, i) => ({ row, arm: sent[i] })).filter(({ row, arm }) => row.outcomes[arm].latencies.length && row.outcomes[alone].latencies.length);
   if (!timed.length) return { ratio: null, sure: false };
   const [split, single] = [timed.map(({ row, arm }) => time(row, arm)), timed.map(({ row }) => time(row, alone))];

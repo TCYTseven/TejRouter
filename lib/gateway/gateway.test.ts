@@ -529,6 +529,7 @@ describe("a 400 or 422", () => {
     ["a validation error that lists the input", { detail: [{ type: "less_than_equal", loc: ["body", "top_p"], msg: "Input should be at most 1", input: { messages: [aboutModels] } }] }],
     ["a refusal with the prompt in its message", { error: { message: `Your request was blocked by the content policy: "${aboutModels}"`, type: "invalid_request_error", code: "content_policy_violation" } }],
     ["a limit on the length of the reply", { error: { message: "`max_tokens` must be less than or equal to `8192`, the maximum value for `max_tokens` is less than the `context_window` for this model", type: "invalid_request_error" } }],
+    ["a limit on the length of the reply, by its new name", { error: { message: "`max_completion_tokens` must be less than or equal to `8192`, the maximum value for `max_completion_tokens` is less than the `context_window` for this model", type: "invalid_request_error" } }],
     ["a parameter the model does not take", { message: 'The model returned the following errors: "thinking.type.enabled" is not supported here. Use "thinking.type.adaptive".' }],
     ["a refusal in a single sentence", { error: `Violated guardrail policy: ${aboutModels}` }],
     ["a message that lists the input", { object: "error", message: `[{'type': 'less_than_equal', 'loc': ('body', 'top_p'), 'msg': 'Input should be at most 1', 'input': {'messages': [{'role': 'user', 'content': '${aboutModels}'}]}}]`, code: 400 }],
@@ -542,6 +543,18 @@ describe("a 400 or 422", () => {
     expect(spare.seen).toHaveLength(0);
   });
 
+  const suspended = "The user says his account has been suspended and his usage limits are gone.";
+  it.each([
+    ["value:", { error: { message: `Extra inputs are not permitted, field: 'messages[1].reasoning_content', value: '${suspended}'`, type: "invalid_request_error" } }],
+    ["input_value=", { error: `1 validation error for ValidatorIterator\n0.type\n  Field required [type=missing, input_value={'text': '${suspended}'}, input_type=dict]` }],
+  ])("is not taken for one about the account because the prompt speaks of one, after %s", async (_name, said) => {
+    const up = await upstream((res) => sendJson(res, 400, said));
+    const spare = await upstream(ok("never"));
+    const { ask, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url), requesty: routerAt("requesty", spare.url) });
+    for (let i = 0; i < 3; i++) expect((await ask({ messages: [{ role: "user", content: suspended }] })).status).toBe(400);
+    expect(gateway.status().coolingDown).toEqual([]);
+  });
+
   const flagged = { message: "Invalid prompt: your prompt was flagged as potentially violating our usage policy.", type: "invalid_request_error", param: null, code: "invalid_prompt" };
   const refusals: [string, Answer, string?][] = [
     ["in a 200 reply", (res) => sendJson(res, 200, { error: flagged })],
@@ -549,6 +562,14 @@ describe("a 400 or 422", () => {
     ["by a content filter", (res) => sendStream(res, [event({ error: { message: "The response was filtered.", code: "content_filter", param: "prompt" } })])],
     ["for a wrong parameter, with only its type in words", (res) => sendJson(res, 200, { error: { message: "`top_p` must be at most 1", type: "invalid_request_error" } })],
     ["on a Responses API router", (res) => sendStream(res, [event({ type: "response.failed", response: { status: "failed", error: { code: "invalid_prompt", message: flagged.message } } })]), "ramp"],
+    [
+      "on a Responses API router, right behind the first word",
+      (res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(event({ type: "response.output_text.delta", delta: "Sure" }) + event({ type: "response.failed", response: { status: "failed", error: { code: "invalid_prompt", message: flagged.message } } }));
+      },
+      "ramp",
+    ],
   ];
   it.each(refusals)("is what a refusal %s counts as, without a number in it", async (_name, answer, id = "openrouter") => {
     const up = await upstream(answer);
@@ -563,7 +584,8 @@ describe("a 400 or 422", () => {
     const spare = await upstream(ok("saved"));
     const offline = async () => Promise.reject(new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND guardrails.example") }));
     const busy = await upstream((res) => sendJson(res, 200, { error: { type: "server_error", code: "server_error", message: "The content filter service timed out, please retry" } }));
-    for (const first of [routerAt("ramp", "http://guardrails.example", { fetch: offline as typeof fetch }), routerAt("openrouter", "http://guardrails.example", { fetch: offline as typeof fetch }), routerAt("openrouter", busy.url)]) {
+    const failing = await upstream((res) => sendStream(res, [event({ type: "response.failed", response: { status: "failed", error: { code: "server_error", message: "The content filter service timed out, please retry" } } })]));
+    for (const first of [routerAt("ramp", failing.url), routerAt("ramp", "http://guardrails.example", { fetch: offline as typeof fetch }), routerAt("openrouter", "http://guardrails.example", { fetch: offline as typeof fetch }), routerAt("openrouter", busy.url)]) {
       const id = first.spec.id;
       const { ask, records, gateway } = gatewayOver({ [id]: first, requesty: routerAt("requesty", spare.url) }, { routes: routesTo(`${id}=small`, B) });
       for (let i = 0; i < 3; i++) expect((await ask({})).headers.get("x-tejrouter-target")).toBe(B);
@@ -621,6 +643,15 @@ describe("a 400 or 422", () => {
     for (let i = 0; i < 4; i++) await (await ask({ stream: true })).text();
     expect(records[3]).toMatchObject({ ok: false, error: "Flagged" });
     expect(gateway.status().coolingDown).toEqual([]);
+  });
+
+  it("rests a Responses API router that says it is over its rate limit", async () => {
+    const up = await upstream((res) => sendStream(res, [event({ type: "response.failed", response: { status: "failed", error: { code: "rate_limit_exceeded", message: "Rate limit reached on tokens per min (TPM)." } } })]));
+    const spare = await upstream(ok("saved"));
+    const { ask, records, gateway } = gatewayOver({ ramp: routerAt("ramp", up.url), openrouter: routerAt("openrouter", spare.url) }, { routes: routesTo("ramp=small", A) });
+    expect((await ask({})).status).toBe(200);
+    expect(records[0].failed[0].status).toBe(429);
+    expect(gateway.status().coolingDown).toMatchObject([{ target: "ramp=small" }]);
   });
 
   it("is told apart on a Responses API router as well", async () => {
@@ -1067,6 +1098,12 @@ describe("callers", () => {
       ["a role that is none", { role: "patient john-doe-hiv is ill", content: "x" }, "Invalid value: 'patient john-doe-hiv is ill'"],
       ["text with HTML escapes", { role: "user", content: "What is John's \"HIV\" status?" }, "Flagged: What is John&#39;s &quot;HIV&quot; status?"],
       ["a few words of Chinese", { role: "user", content: "患者张三确诊患有癌症请写信给他的家人说明情况" }, "Input contains blocked words: 张三确诊患有癌症"],
+      ["a short statement in Chinese", { role: "user", content: "请帮我写一封信，内容是李明得了艾滋病，需要请假两周。" }, "sensitive words detected: 李明得了艾滋病"],
+      ["Chinese with a date in it", { role: "user", content: "请总结一下病历：2024年3月李明入院，已经通知家属。" }, "blocked: 2024年3月李明入院"],
+      ["a few words of Korean", { role: "user", content: "다음 내용을 요약해 주세요: 김민수 전화번호 010-1234" }, "blocked: 김민수 전화번호"],
+      ["a table sent as a document", { role: "user", content: [{ type: "document", source: { type: "text", media_type: "text/plain", data: "name,email\njohn-doe-hiv,john@example.com" } }] }, "Blocked: john-doe-hiv,john@example.com"],
+      ["a Chinese document", { role: "user", content: [{ type: "document", source: { type: "text", data: "患者李明华，身份证号一一零。\n诊断为艾滋病，已告知家属。" } }] }, "Blocked: 诊断为艾滋病，已告知家属"],
+      ["text behind a data link", { role: "user", content: "data:image/png;base64,AAAA shows that john-doe-hiv is ill" }, "Blocked: shows that john-doe-hiv is ill"],
       ["a very short Chinese prompt", { role: "user", content: "自杀" }, "输入包含敏感词：自杀"],
       ["a quote that the log would cut off", { role: "user", content: "john-doe-hiv since 2019" }, `${"x ".repeat(145)}john-doe-hiv since 2019`],
       ["text behind escapes", { role: "user", content: "Пациент Иван Петров болен" }, "Bad input: john-doe-hiv \\u041f\\u0430\\u0446\\u0438\\u0435\\u043d\\u0442 \\u0418\\u0432\\u0430\\u043d \\u041f\\u0435\\u0442\\u0440\\u043e\\u0432"],

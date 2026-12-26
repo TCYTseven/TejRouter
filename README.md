@@ -204,7 +204,7 @@ npm run cli -- route "What is 17% of 2340?"
 
 ### 3. See what it cost
 
-Each request is logged to `data/traffic/` with its kind, the router and model it went to, time, tokens and cost. Prompts and replies are left out unless you start `serve` with `--record`. Without it, an error message that repeats part of the prompt (about a dozen letters in a row, or a short prompt as a whole) is left out too.
+Each request is logged to `data/traffic/` with its kind, the router and model it went to, time, tokens and cost. Prompts and replies are left out unless you start `serve` with `--record`. Without it, an error message that repeats part of the prompt (about a dozen letters in a row, six in Chinese, Japanese or Korean, or a short prompt as a whole) is left out too.
 
 ```bash
 npm run cli -- usage

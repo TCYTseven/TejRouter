@@ -1,6 +1,7 @@
 import { parseTasksFile } from "@/lib/bench/custom";
 import { containsPhrase, countWords, extractAnswerBlock, extractAnswerLine, gradeWith, normalizeText } from "@/lib/bench/grade-core";
 import type { BenchTask, GraderSpec } from "@/lib/bench/types";
+import { DENSE } from "@/lib/routes/text";
 import { hashString } from "@/lib/stats/rng";
 import type { ChatMessage } from "@/lib/types";
 import type { TrafficRecord } from "./types";
@@ -317,21 +318,38 @@ export interface Answered {
 /** What one prompt was answered with, and by which model. */
 export type Label = Pick<CollectedTask, "id" | "category" | "expected"> & { by: string };
 
+const NEGATED = /^(?:not|non|no|nicht|keine?|nao|не)[\s_-]+(.+)$|^不(.+)$/;
+
 /** A text that a model answers this many prompts of one kind with is a label rather than a name or a fact. */
 const LABEL_PROMPTS = 3;
 
-const EDGE = String.raw`[,.;:/|="'\x60*()\[\]{}<>?!\n]|\s[-–—]|\b(?:or|and|vs|to`;
-const BEFORE = String.raw`(?:^|\n)\s*[-•\d.)]*|${EDGE}|use|say|answer|reply|with|either)\b`;
-const AFTER = String.raw`$|${EDGE}|if|for|when|means|priority|severity|risk|level)\b`;
+// Around the answers a prompt lists, in the form of normalizeText. \b only knows the letters a to z.
+const word = (words: string) => String.raw`(?<![\p{L}\p{N}])(?:${words})(?![\p{L}\p{N}])`;
+const AND_OR = String.raw`${word("or|and|vs|to|oder|und|bis|o|ou|u|y|e|et|или|и")}|或|和|还是|還是|、`;
+const EDGE = String.raw`[,.;:/|="'\x60*()\[\]{}<>?!\n，。；：？！「」“”（）]|\s[-–—]|${AND_OR}`;
+const BEFORE = String.raw`(?:^|\n)\s*[-•\d.)]*|${EDGE}|${word("use|say|answer|reply|with|either|mit")}`;
+const AFTER = String.raw`$|${EDGE}|\d+[.)]|${word("if|for|when|means|priority|severity|risk|level")}|から`;
+
+const partsOf = (label: string) => label.split(/[\s_-]+/);
+const labelPattern = (label: string) =>
+  partsOf(label)
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"))
+    .join(String.raw`[\s_\-]+`);
 
 /** Whether a prompt lists `label` as one of the answers to give: "high or very high", but not "a very high wall". */
-function offers(prompt: string, label: string): boolean {
-  const words = label.split(/[\s_-]+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  return new RegExp(`(?:${BEFORE})[^\\S\\n]*${words.join("[\\s_-]+")}[^\\S\\n]*(?:${AFTER})`).test(prompt);
+const offers = (prompt: string, label: string) =>
+  // Most prompts do not have the label at all, and the pattern takes far longer to build than to look for its parts.
+  partsOf(label).every((w) => prompt.includes(w)) && new RegExp(String.raw`(?:${BEFORE})[^\S\n]*${labelPattern(label)}[^\S\n]*(?:${AFTER})`, "u").test(prompt);
+
+/** Whether a list of answers starts with `label`, right behind other words, and goes on to `then`: "Is it high, very high or low?" */
+function opensList(prompt: string, label: string, then: string): boolean {
+  const start = DENSE.test(label[0]) ? "" : String.raw`(?<![\p{L}\p{N}])`;
+  return new RegExp(String.raw`${start}${labelPattern(label)}[^\S\n]*(?:[,/|;，；]|${AND_OR})[^.?!\n。？！]*${then}`, "u").test(prompt);
 }
 
 /** Whether a prompt offers a label and a longer one that has it inside, as two answers to choose from. */
-const offersBoth = (prompt: string, label: string, longer: string) => offers(prompt, longer) && offers(prompt.replaceAll(longer, " "), label);
+const offersBoth = (prompt: string, label: string, longer: string) =>
+  offers(prompt, longer) && (offers(prompt.replaceAll(longer, " "), label) || opensList(prompt, label, labelPattern(longer)));
 
 /** The messages in the form of normalizeText, line by line. */
 const promptOf = ({ system = "", prompt = "", messages = [] }: CollectedTask) => [system, prompt, ...messages.map((m) => m.content)].join("\n").split("\n").map(normalizeText).join("\n");
@@ -352,7 +370,7 @@ export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
     const label = normalizeText(expected);
     if (!texts.has(label)) texts.set(label, expected);
     inUse.set(category, (inUse.get(category) ?? new Set()).add(label));
-    const plain = /^(?:not|non|no)[\s_-]+(.+)$/.exec(label)?.[1];
+    const plain = NEGATED.exec(label)?.slice(1).find(Boolean);
     if (plain) negations.set(plain, (negations.get(plain) ?? new Set()).add(label));
     const key = JSON.stringify([category, by]);
     const { prompts } = uses.get(key) ?? { prompts: new Map<string, Set<string>>() };
@@ -375,7 +393,7 @@ export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
     if (typeof task.expected !== "string" || (given && given.kind !== "contains")) continue;
     const label = normalizeText(task.expected);
     const prompt = promptOf(task);
-    const denied = ["not ", "non-", "non ", "no "].map((no) => no + label);
+    const denied = ["not ", "non-", "non ", "no ", "nicht ", "nao ", "не ", "不"].map((no) => no + label);
     const offered = [
       ...denied.filter((other) => offers(prompt, other)),
       ...[...(inUse.get(task.category) ?? [])].filter((other) => other !== label && other.includes(label) && containsPhrase(other, label) && offersBoth(prompt, label, other)),
@@ -390,70 +408,80 @@ export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
 /** Whether the grader of a task accepts a reply. Collected tasks hold no code, which is all that grading needs more for. */
 const accepts = (task: CollectedTask, reply: string) => gradeWith(taskOf({ expected: task.expected, grader: task.grader }), reply, () => ({ passed: 0, total: 1, failures: [] })).correct;
 
-/** Words that make another answer of the one they are added to. */
-const CHANGES_ANSWER =
-  /^(?:not|non|no|never|neither|without|very|extremely|highly|super|ultra|too|more|most|less|least|partially|partly|mostly|mainly|slightly|somewhat|fairly|quite|rather|almost|nearly|moderately|semi|half|false|anti|or|and|but|hundred|thousand|million|billion|trillion|am|pm|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sept?(ember)?|oct(ober)?|nov(ember)?|dec(ember)?)$/;
-
-/** What a longer answer adds to a shorter one, in words, or null when it is not a longer wording of it. */
-function wordsAdded(long: string, short: string | number): string[] | null {
-  const text = normalizeText(long);
-  let rest: string;
-  if (typeof short === "number") {
-    // An amount with its unit, such as "42 km". The year of a date and one end of a range are other answers.
-    const m = /^(\S*\d)\s?(\p{L}+(?: \p{L}+)?)$/u.exec(text);
-    if (!m || numberAnswer(m[1])?.expected !== short) return null;
-    rest = m[2];
-  } else {
-    const phrase = normalizeText(short);
-    if (!containsPhrase(text, phrase)) return null;
-    rest = text.replace(phrase, " ");
-  }
-  const words = rest.match(/[\p{L}\p{N}]+/gu) ?? [];
-  return words.some((w) => CHANGES_ANSWER.test(w)) ? null : words;
-}
-
 /** An answer in words or a number, as opposed to a JSON object or the letter of a choice. */
 const plainAnswer = ({ expected, grader }: CollectedTask) =>
   (typeof expected === "string" || typeof expected === "number") && !(typeof grader === "object" && grader.kind === "choice") ? expected : null;
 
-function sameAnswer(a: Answered, b: Answered): boolean {
-  const [x, y] = [plainAnswer(a.task), plainAnswer(b.task)];
-  // A reply may name the other answer on the way to its own, so what was taken from it is compared where that says enough.
-  if (x === null || y === null) return accepts(a.task, b.reply) || accepts(b.task, a.reply);
-  if (!accepts(a.task, String(y)) && !accepts(b.task, String(x))) return false;
-  if (typeof x === "number" && typeof y === "number") return true;
-  const [long, short] = typeof x === "string" && (typeof y === "number" || x.length > y.length) ? [x, y] : [String(y), x];
-  return wordsAdded(long, short) !== null;
+/** Words next to a number that make another amount, a time or a date of it, in the form of normalizeText. */
+const NOT_A_UNIT =
+  /^(?:k|b|bn|mn|tn|mio|mrd|lakh|crore|dozen|hundred|thousand|mil|(?:mi|bi|tri)l(?!es?$|limet|ligram|lilit)\p{L}+|am|pm|bc|bce|ad|ce|st|nd|rd|th|or|and|to|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\p{L}*)$/u;
+const UNIT =
+  /^(?:\p{L}{1,3}|percent|degrees|celsius|fahrenheit|(?:kilo|centi|milli)?(?:met(?:er|re)|gram|lit(?:er|re))s?|miles?|feet|inches|pounds?|ounces?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|dollars?|euros?)$/u;
+
+/** Whether an answer is this number with nothing but a unit or a currency: "42 km", "USD 1,250.00", but not "42 million" or "42 BC". */
+function isAmount(text: string, amount: number, prompt: string): boolean {
+  const m = /^(?:(?:[Aa]bout|[Aa]round|[Aa]pproximately|[Rr]oughly|ca\.?|[~≈])\s*)?(\p{Sc}|[A-Z]{3}(?=\s))?\s*([-−–+]?[\d.,]*\d)(\s*)([^\d]*)$/u.exec(text.trim());
+  if (!m || numberAnswer(m[2])?.expected !== amount || NOT_A_UNIT.test(normalizeText(m[1] ?? ""))) return false;
+  const [, currency, , space, rest] = m;
+  const units = rest.match(/\p{L}+/gu) ?? [];
+  // "4.2M", "$5 m" and "5 T" are millions and trillions, "5 m" a length.
+  if (/^[mt]$/i.test(units[0] ?? "") && (!space || currency || /[MT]/.test(rest))) return false;
+  return /^[\p{L}\s%‰°\p{Sc}/²³.]*$/u.test(rest) && units.length <= 2 && units.map(normalizeText).every((u) => !NOT_A_UNIT.test(u) && (UNIT.test(u) || containsPhrase(prompt, u)));
+}
+
+const CHANGES_ANSWER = /^(?:or|and|but|not|to|if|unless|until|with|without|except|only|pending|too|in|at|on|by|\p{L}+ly)$/u;
+
+/**
+ * The words with which a longer answer only goes on, as "High priority" does after "High", or null. What comes first can
+ * change an answer in any language ("very high", "nicht relevant"), and so can names, numbers and what is behind a comma.
+ */
+function wordsAfter(long: string, short: string): string[] | null {
+  if (!long.toLowerCase().startsWith(short.toLowerCase())) return null;
+  const more = /^(?:\s+\p{Ll}+){1,2}$/u.exec(long.slice(short.length));
+  const words = more?.[0].trim().split(/\s+/) ?? [];
+  return words.length && !words.some((w) => CHANGES_ANSWER.test(w)) ? words : null;
+}
+
+/** Whether the shorter of two wordings is enough of an answer: the prompt offers it, or already has the words it leaves out. */
+function isEnough(short: string, long: string, more: string[], prompt: string): boolean {
+  const [label, longer, words] = [normalizeText(short), normalizeText(long), more.map(normalizeText)];
+  if (!containsPhrase(prompt, longer)) return offers(prompt, label) || opensList(prompt, label, "") || words.every((w) => containsPhrase(prompt, w));
+  const rest = prompt.replaceAll(longer, " ");
+  // "High" does for one of "high priority, medium priority, low priority".
+  return offers(prompt, longer) ? words.every((w) => containsPhrase(rest, w)) && !containsPhrase(rest, label) : offers(rest, label);
 }
 
 /**
  * Compares what the app was told with what a reference model says to the same prompts, both told apart from the other
- * labels already. The answer of the reference counts. Where it only repeats words of the question next to what the app
- * was told, the shorter wording is expected: a model that says "High" is as right as one that says "High priority".
+ * labels already. The answer of the reference is the expected one, unless it is what the app was told with a unit or a
+ * word of the question behind it: a model that says "High" is as right as one that says "High priority".
  */
 export function settle(app: Answered[], reference: Answered[]): { tasks: CollectedTask[]; agreed: number } {
   const own = new Set(reference.map(({ task }) => labelKey(task)));
   let agreed = 0;
-  const tasks = reference.map((theirs, i) => {
-    const { task } = theirs;
-    if (!sameAnswer(app[i], theirs)) return task;
-    agreed++;
-    const [short, long] = [plainAnswer(app[i].task), plainAnswer(task)];
-    // A model that says "High" to one prompt and "High priority" to another may mean two things by them.
-    if (short === null || typeof long !== "string" || own.has(labelKey(app[i].task))) return task;
-    const words = wordsAdded(long, short);
-    if (!words?.length) return task;
-    if (typeof short === "string") {
-      const [prompt, all, part] = [promptOf(task), normalizeText(long), normalizeText(short)];
-      if (!words.every((w) => containsPhrase(prompt, w))) return task;
-      // "Support" is not enough when the prompt has both "Technical support" and "Billing support".
-      const rest = prompt.replaceAll(all, " ");
-      if (rest !== prompt && containsPhrase(rest, part) && !offers(rest, part)) return task;
+  const tasks = reference.map(({ task, reply }, i) => {
+    const other = app[i];
+    const [ours, theirs] = [plainAnswer(other.task), plainAnswer(task)];
+    const prompt = promptOf(task);
+    let same: boolean;
+    let shorter = false;
+    // A reply may name the other answer on the way to its own, so what was taken from it is compared where that says enough.
+    if (ours === null || theirs === null) same = accepts(other.task, reply) || accepts(task, other.reply);
+    else if (typeof ours === "number" && typeof theirs === "number") same = accepts(task, String(ours));
+    else if (typeof ours === "number") same = shorter = isAmount(String(theirs), ours, prompt);
+    else if (typeof theirs === "number") same = isAmount(ours, theirs, prompt);
+    else {
+      const more = accepts(other.task, theirs) ? wordsAfter(theirs, ours) : null;
+      same = !!more || normalizeText(ours) === normalizeText(theirs) || (accepts(task, ours) && !!wordsAfter(ours, theirs));
+      // A model that says "High" to one prompt and "High priority" to another may mean two things by them.
+      shorter = !!more && !own.has(labelKey(other.task)) && isEnough(ours, theirs, more, prompt);
     }
+    if (same) agreed++;
+    if (!shorter) return task;
     const { expected: _e, grader: _g, ...fields } = task;
     void _e;
     void _g;
-    return { ...fields, expected: short, ...(app[i].task.grader ? { grader: app[i].task.grader } : {}) };
+    return { ...fields, expected: other.task.expected, ...(other.task.grader ? { grader: other.task.grader } : {}) };
   });
   return { tasks, agreed };
 }

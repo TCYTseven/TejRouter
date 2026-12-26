@@ -303,9 +303,29 @@ describe("collectTasks", () => {
     "Say high, or very high if it blocks work. Ticket",
     "Is this a low, medium, high or very high priority ticket? Ticket",
     "Answer either high or very high. Ticket",
+    "Classify the severity as high, very high, medium or low. Ticket",
+    "Is it high, very high, medium or low? Ticket",
+    "Return high, very high or low. Ticket",
+    "The severity can be high, very high or low. Ticket",
   ])("sees both answers in %j", (question) => {
     const { tasks } = collectTasks([record(`${question} 1`, "High"), record(`${question} 2`, "Very high")]);
     expect(scores(tasks, `${question} 1`, ["High", "Very high"])).toEqual([1, 0]);
+  });
+
+  it.each([
+    ["Is the claim supported, partially supported, or not supported by the evidence?", "Supported", "Partially supported"],
+    ["Should this claim be approved, partially approved or denied?", "Approved", "Partially approved"],
+    ["Priorität: niedrig, mittel, hoch oder sehr hoch?", "Hoch", "Sehr hoch"],
+    ["Prioridad: baja, media, alta o muy alta", "Alta", "Muy alta"],
+    ["Priorité : faible, moyen, élevé ou très élevé", "Élevé", "Très élevé"],
+    ["Antworte mit relevant oder nicht relevant.", "Relevant", "Nicht relevant"],
+    ["Это спам или не спам?", "Спам", "Не спам"],
+    ["只回答是或不是", "是", "不是"],
+    ["优先级：低、中、高、最高", "高", "最高"],
+    ["優先度を低、中、高、最高から選んでください。", "高", "最高"],
+  ])("sees both answers in %j as well", (question, short, long) => {
+    const { tasks } = collectTasks([record(`${question} (1)`, short), record(`${question} (2)`, long)]);
+    expect(scores(tasks, `${question} (1)`, [short, long])).toEqual([1, 0]);
   });
 
   it.each([
@@ -366,18 +386,53 @@ describe("settling between the app and a reference model", () => {
     ["Is this a high priority ticket? High or low.", "High", "High priority", "High"],
     ["How many days are in 2 weeks?", "14", "14 days", 14],
     ["How far is it?", "42", "42 km", 42],
-    ["Capital of France?", "Paris", "Paris, France", "Paris"],
+    ["Is this review positive or negative?", "Positive", "Positive sentiment", "Positive"],
+    ["Rate the urgency as low, medium or high.", "High", "High priority", "High"],
     ["What does it cost?", "$45.20", "45.20 USD", 45.2],
+    ["What does it cost?", "1,250.00", "USD 1,250.00", 1250],
+    ["What does it cost?", "€1250", "EUR 1250", 1250],
+    ["What does it cost?", "120", "120 €", 120],
+    ["How fast is it?", "210", "210 km/h", 210],
+    ["How large is it?", "85", "85 m²", 85],
+    ["How cold is it?", "4", "4 °C", 4],
+    ["How far is the moon?", "384,400", "About 384,400 km", 384400],
+    ["How thick is it?", "5", "5 millimetres", 5],
+    ["How many open tickets are left?", "7", "7 tickets", 7],
   ];
   it.each(same)("%s Takes the shorter wording: %s for %s", (prompt, app, reference, expected) => expect(between(prompt, app, reference)).toEqual([expected, 1]));
 
   const kept: [string, string, string, string | number, number][] = [
-    // The same answer, where the longer wording says more than the question did.
-    ["Where is the Louvre?", "Paris", "Paris, France", "Paris, France", 1],
-    ["Which team? Billing Support, Technical Support or Sales.", "Support", "Technical Support", "Technical Support", 1],
+    // The same answer, as it is.
     ["What is 6*7? A) 36 B) 42 C) 48", "42", "B) 42", "B", 1],
     ["How many days are in 2 weeks?", "14 days", "14", 14, 1],
+    // One that says more, which may matter.
+    ["Where is the Louvre?", "Paris", "Paris, France", "Paris, France", 0],
+    ["Which team? Billing Support, Technical Support or Sales.", "Support", "Technical Support", "Technical Support", 0],
+    ["Extract the customer's full name.\n\nCustomer: Maria Garcia Lopez\nOrder: 8841", "Maria Garcia", "Maria Garcia Lopez", "Maria Garcia Lopez", 0],
+    ["Full name?\n\nFirst name: Maria\nLast name: Garcia", "Maria", "Maria Garcia", "Maria Garcia", 0],
+    ["When is it due?\n\nDue: 5 March 2019", "March 2019", "5 March 2019", "5 March 2019", 0],
+    ["Which product is it?\n\nProduct: iPhone 15 Pro Max", "iPhone 15", "iPhone 15 Pro Max", "iPhone 15 Pro Max", 0],
+    ["Which country?\n\nCountry: South Sudan", "Sudan", "South Sudan", "South Sudan", 0],
+    ["What was ordered?\n\nI got a blue shirt, but my order was a red shirt.", "Red", "Red shirt", "Red shirt", 1],
     // Another answer, in spite of a word in common.
+    ["Rate the statement on a scale from strongly disagree to strongly agree.", "Agree", "Strongly agree", "Strongly agree", 0],
+    ["Skala von sehr niedrig bis sehr hoch", "Hoch", "Sehr hoch", "Sehr hoch", 0],
+    ["Escala de muy baja a muy alta", "Alta", "Muy alta", "Muy alta", 0],
+    ["Échelle de très faible à très élevée", "Élevée", "Très élevée", "Très élevée", 0],
+    ["Ist der Text relevant?", "Relevant", "Nicht relevant", "Nicht relevant", 0],
+    ["客户满意吗？", "满意", "不满意", "不满意", 0],
+    ["Should this claim be approved or denied?", "Approved", "Approved with conditions", "Approved with conditions", 0],
+    ["Is the risk low or high?", "Low", "Low to medium", "Low to medium", 0],
+    ["What was the revenue in Q3?\n\nRevenue in Q3 was $4.2M.", "4.2", "$4.2M", "$4.2M", 0],
+    ["How many users?\n\n50K users", "50", "50K", "50K", 0],
+    ["When does it start?", "5", "5 pm", "5 pm", 0],
+    ["When does it start?", "5", "5 May", "5 May", 0],
+    ["When does it start?", "5", "May 5", "May 5", 0],
+    ["When does it start?", "5", "MAY 5", "MAY 5", 0],
+    ["When was the city founded?", "42", "42 BC", "42 BC", 0],
+    ["¿Cuáles fueron los ingresos?\n\nIngresos: 42 millones de euros", "42", "42 millones", "42 millones", 0],
+    ["How large is the budget?", "5", "$5 m", "$5 m", 0],
+    ["Which priority? 1. high 2. high priority", "High", "High priority", "High priority", 0],
     ["Which planet is larger, Jupiter or Saturn?", "Saturn", "Between Jupiter and Saturn, the larger planet is **Jupiter**.", "Jupiter", 0],
     ["Which planet is larger, Jupiter or Saturn?", "Between Jupiter and Saturn, the larger planet is **Saturn**.", "Jupiter", "Jupiter", 0],
     ["What is the capital of Australia, Sydney or Canberra?", "Sydney", "Canberra (not Sydney)", "Canberra (not Sydney)", 0],

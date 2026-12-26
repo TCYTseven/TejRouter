@@ -1,5 +1,8 @@
 import { SUITES } from "@/lib/bench/suites";
 
+/** Writing without spaces between words, where a character is a word or most of one, and Korean. */
+export const DENSE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
 /** Longest text the classifier reads. */
 const MAX_CHARS = 4000;
 /** What the system prompt may take of it when the user's message is long too. */

@@ -4,7 +4,7 @@ import { asText, routedModel, type RouterTarget } from "@/lib/providers/openai";
 import { classify } from "@/lib/routes/classify";
 import { routeFor } from "@/lib/routes/routes-file";
 import { formatTarget, parseTarget } from "@/lib/routes/targets";
-import { promptText } from "@/lib/routes/text";
+import { DENSE, promptText } from "@/lib/routes/text";
 import type { RoutesFile } from "@/lib/routes/types";
 import type { Usage } from "@/lib/types";
 import { callAsChat, cannotHonour, isTextOnly, messageTexts, networkError, plainMessages, RouterError, streamOf, stringsIn, type ChatBody } from "./adapt";
@@ -163,10 +163,13 @@ const ABOUT = {
 
 /**
  * Words that say nothing about what went wrong: Python servers go on with the input an error is about, Bedrock starts each
- * message with "The model", and Groq explains the limit of `max_tokens`, which the app chose, with the context window.
+ * message with "The model", and Groq explains the longest reply an app can ask for with the context window.
  */
 const withoutFrame = (said: string) =>
-  said.replace(/['"]input['"]\s*:[^]*/, "").replace("The model returned the following errors:", "").replace(/`max_tokens` is less than the `context_window`/, "");
+  said
+    .replace(/(?:['"]input['"]\s*:|\binput_value=|, value: )[^]*/, "")
+    .replace("The model returned the following errors:", "")
+    .replace(/`\w+` is less than the `context_window`/, "");
 
 /** What the router says itself in an error, or in the body it came in. The rest may repeat the prompt, which can be about models too. */
 function saidIn(e: any): string {
@@ -231,10 +234,9 @@ function httpError(status: number, text: string): Problem {
 
 /** An error that shares this many letters and digits in a row with the prompt is quoting it. */
 const QUOTE_LENGTH = 12;
-/** The same for writing where a character is a word or most of one. */
-const DENSE_QUOTE_LENGTH = 8;
-const DENSE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const ALL_DENSE = new RegExp(`^${DENSE.source}+$`, "u");
+/** The same for writing where a character is a word or most of one, and how many of them have to be such characters. */
+const DENSE_QUOTE_LENGTH = 6;
+const DENSE_IN_QUOTE = 4;
 /** Looking through a longer prompt would hold up every other request. */
 const MAX_SEARCHED_CHARS = 250_000;
 
@@ -271,7 +273,8 @@ function quoteFinder(messages: unknown[]): (error: string) => boolean {
     const [spaced, said] = [words.join(" "), words.join("")];
     if (prompt.short.some((text) => text.test(spaced))) return true;
     for (let i = 0; i < said.length; i++) {
-      const length = ALL_DENSE.test(said.slice(i, i + DENSE_QUOTE_LENGTH)) ? DENSE_QUOTE_LENGTH : QUOTE_LENGTH;
+      const dense = said.slice(i, i + DENSE_QUOTE_LENGTH).match(new RegExp(DENSE, "gu"))?.length ?? 0;
+      const length = dense >= DENSE_IN_QUOTE ? DENSE_QUOTE_LENGTH : QUOTE_LENGTH;
       const piece = said.slice(i, i + length);
       if (piece.length === length && prompt.long.some((text) => text.includes(piece))) return true;
     }
@@ -747,7 +750,8 @@ export function createGateway(opts: GatewayOptions): Gateway {
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       const mask = maskOf(target);
-      const outcome = e instanceof RouterError ? judgeReply({ error: { message } }, new Headers(), mask, pinned)! : { type: "failed" as const, status: null, ...inWords(mask(message)), brief: "error" };
+      const reported = e instanceof RouterError && typeof e.reported === "object" ? e.reported : {};
+      const outcome = e instanceof RouterError ? judgeReply({ error: { ...reported, message } }, new Headers(), mask, pinned)! : { type: "failed" as const, status: null, ...inWords(mask(message)), brief: "error" };
       return { outcome, model, target };
     }
   }

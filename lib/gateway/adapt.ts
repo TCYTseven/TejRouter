@@ -33,14 +33,14 @@ export function messageTexts(messages: unknown[]): string[] {
     .filter((t): t is string => typeof t === "string");
 }
 
-/** Fields of a message that hold a word of the protocol or a file's bytes, unless there is a space in them. */
+/** Fields of a message that hold a word of the protocol or a file's bytes, unless there are other characters in them. */
 const NOT_WRITTEN = new Set(["role", "type", "detail", "format", "data"]);
 const DATA_URL = /^data:(?:[^\s,]*;base64,|[\w.+-]+\/[\w.+-]+[;,])/i;
 
 /** Everything in the messages that someone may have written: texts, links, file names and what tools were called with. */
 export function stringsIn(value: unknown, field = ""): string[] {
   if (typeof value === "number") return [String(value)];
-  if (typeof value === "string") return DATA_URL.test(value) || (NOT_WRITTEN.has(field) && !/[^\S\r\n]/.test(value)) ? [] : [value];
+  if (typeof value === "string") return (DATA_URL.test(value) && !/[^\S\r\n]/.test(value)) || (NOT_WRITTEN.has(field) && /^[\w+/=\r\n-]*$/.test(value)) ? [] : [value];
   if (!value || typeof value !== "object") return [];
   return Object.entries(value).flatMap(([key, v]) => [...(/\s/.test(key) ? [key] : []), ...stringsIn(v, key)]);
 }
@@ -100,7 +100,12 @@ export function cannotHonour(body: ChatBody, spec: ProviderSpec): string | null 
 }
 
 /** What a router says went wrong in a reply that did not fail as such. */
-export class RouterError extends Error {}
+export class RouterError extends Error {
+  /** `reported`: the error as the router sent it. */
+  constructor(message: string, readonly reported: unknown) {
+    super(message);
+  }
+}
 
 /** A network failure in words: fetch itself only says "fetch failed" and keeps the reason in `cause`. */
 export function networkError(e: unknown): string {
@@ -144,6 +149,7 @@ export async function callAsChat(target: RouterTarget, model: string, body: Chat
   let calls = 0;
   let headers = new Headers();
   let refusal: string | null = null;
+  let reported: { error: unknown } | null = null;
   const watched: typeof fetch = async (input, init) => {
     calls++;
     let res: Response;
@@ -161,7 +167,8 @@ export async function callAsChat(target: RouterTarget, model: string, body: Chat
   const id = `chatcmpl-${Math.random().toString(36).slice(2, 12)}`;
   const created = Math.floor(Date.now() / 1000);
   // No time limit here: the gateway limits the wait for each part itself.
-  const call = (onDelta?: (text: string) => void) => callChatWith({ ...target, fetch: watched }, request, { signal, timeoutMs: null, onDelta });
+  const call = (onDelta?: (text: string) => void) => callChatWith({ ...target, fetch: watched }, request, { signal, timeoutMs: null, onDelta, onRouterError: (error) => void (reported = { error }) });
+  const errorOf = (r: ChatResult) => (reported ? new RouterError(r.error ?? "no answer", reported.error) : new Error(r.error ?? "no answer"));
 
   const respond = (payload: BodyInit, type: string) => {
     const out = new Headers({ "content-type": type });
@@ -172,8 +179,7 @@ export async function callAsChat(target: RouterTarget, model: string, body: Chat
     return new Response(payload, { headers: out });
   };
   const failed = (r: ChatResult): Response => {
-    if (r.httpStatus != null && r.httpStatus < 400) throw new RouterError(r.error ?? "no answer");
-    if (r.httpStatus == null || refusal == null) throw new Error(r.error ?? "no answer");
+    if (r.httpStatus == null || r.httpStatus < 400 || refusal == null) throw errorOf(r);
     headers.delete("content-length");
     headers.delete("content-encoding");
     return new Response(refusal, { status: r.httpStatus, headers });
@@ -208,7 +214,7 @@ export async function callAsChat(target: RouterTarget, model: string, body: Chat
     })
       .then((r) => {
         if (!r.ok && !out) return resolve(failed(r));
-        if (!r.ok) return closed ? undefined : out?.error(new Error(r.error ?? "no answer"));
+        if (!r.ok) return closed ? undefined : out?.error(errorOf(r));
         open();
         // Which model answered is only known now.
         const served = { model: r.servedModel ?? model };
