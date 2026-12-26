@@ -5,18 +5,19 @@ import { analyzeRun } from "@/lib/analysis";
 import { compareRuns } from "@/lib/analysis/advanced";
 import { parseTasksFile, TasksFileError } from "@/lib/bench/custom";
 import { BenchConfigError, planRun, runBench } from "@/lib/bench/runner";
-import { listRuns, loadRun, saveRun } from "@/lib/bench/store";
+import { listRuns, saveRun } from "@/lib/bench/store";
 import { SUITES } from "@/lib/bench/suites";
 import { HARD_MIN_DIFFICULTY, type BenchRun, type BenchRunConfig, type BenchSuite } from "@/lib/bench/types";
 import { callChat } from "@/lib/providers/client";
 import { getProviderSpec } from "@/lib/providers/registry";
-import { isConfigured, providerStatuses, resolveProvider } from "@/lib/providers/server";
+import { providerStatuses } from "@/lib/providers/server";
 import { ms, pct, usd } from "@/components/report/format";
 import pkg from "../package.json";
 import { renderCsv } from "./csv";
 import { findMisses } from "./failures";
 import { ENV_FILE, TASKS_FILE, init } from "./init";
 import { renderMarkdown, renderText, style, textTable } from "./render";
+import { UsageError, OPTIONS, colorOn, fraction, list, number, parseArms, points, resolveRun, type Flags } from "./shared";
 import { checkGate, summarize, type Gate, type GateOptions } from "./summary";
 
 /**
@@ -73,75 +74,12 @@ A run is "latest", a run id from "tejrouter runs", or a path to a run's JSON fil
 Keys are read from .env.local in the current directory (see .env.example).
 In GitHub Actions the report is also added to the run's summary page.`;
 
-class UsageError extends Error {}
-
-const OPTIONS = {
-  routers: { type: "string" },
-  tasks: { type: "string" },
-  suites: { type: "string" },
-  preset: { type: "string" },
-  reps: { type: "string" },
-  "max-tasks": { type: "string" },
-  seed: { type: "string" },
-  concurrency: { type: "string" },
-  "max-tokens": { type: "string" },
-  temperature: { type: "string" },
-  name: { type: "string" },
-  "max-spend": { type: "string" },
-  "dry-run": { type: "boolean" },
-  baseline: { type: "string" },
-  "max-drop": { type: "string" },
-  "fail-under": { type: "string" },
-  "max-cost-increase": { type: "string" },
-  md: { type: "string" },
-  out: { type: "string" },
-  csv: { type: "string" },
-  json: { type: "boolean" },
-  limit: { type: "string" },
-  test: { type: "boolean" },
-  help: { type: "boolean", short: "h" },
-  version: { type: "boolean", short: "v" },
-} as const;
-
-type Flags = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>["values"];
-
 const PRESETS: Record<string, { maxTasksPerSuite?: number; repetitions: number; minDifficulty?: number }> = {
   quick: { maxTasksPerSuite: 10, repetitions: 1 },
   standard: { repetitions: 1 },
   thorough: { repetitions: 3 },
   hard: { repetitions: 1, minDifficulty: HARD_MIN_DIFFICULTY },
 };
-
-const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-
-function number(flags: Flags, name: keyof Flags & string, opts: { int?: boolean; min?: number } = {}): number | undefined {
-  const raw = flags[name];
-  if (raw === undefined) return undefined;
-  const n = Number(raw);
-  if (typeof raw !== "string" || !raw.trim() || !Number.isFinite(n) || (opts.int && !Number.isInteger(n)) || (opts.min != null && n < opts.min)) {
-    throw new UsageError(`--${name} must be ${opts.int ? "a whole number" : "a number"}${opts.min != null ? ` of at least ${opts.min}` : ""}, got "${String(raw)}".`);
-  }
-  return n;
-}
-
-/** "80", "80%" and "0.8" all mean 80%. */
-function fraction(flags: Flags, name: "fail-under"): number | undefined {
-  const raw = flags[name];
-  if (raw === undefined) return undefined;
-  const n = Number(raw.trim().replace(/%$/, ""));
-  if (!Number.isFinite(n) || n < 0 || n > 100) throw new UsageError(`--${name} must be a percentage from 0 to 100, got "${raw}".`);
-  return n > 1 || raw.includes("%") ? n / 100 : n;
-}
-
-/** A drop is always in points: "1" is one point, not 100%, so a small limit is not read as a share. */
-function points(flags: Flags, name: "max-drop"): number | undefined {
-  const raw = flags[name];
-  if (raw === undefined) return undefined;
-  const text = raw.trim().replace(/%$/, "");
-  const n = Number(text);
-  if (!text || !Number.isFinite(n) || n < 0 || n > 100) throw new UsageError(`--${name} must be a number of points from 0 to 100, got "${raw}".`);
-  return n / 100;
-}
 
 /** Load .env.local, then .env, without overriding variables that are already set. */
 function loadEnv() {
@@ -153,50 +91,6 @@ function loadEnv() {
       console.error(`Could not read ${f}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-}
-
-async function resolveRun(ref: string): Promise<BenchRun> {
-  if (ref === "latest") {
-    const [newest] = await listRuns();
-    if (!newest) throw new UsageError("There are no saved runs yet. Run `tejrouter bench` first.");
-    ref = newest.id;
-  }
-  if (existsSync(ref)) {
-    try {
-      const run = JSON.parse(await fs.readFile(ref, "utf8")) as BenchRun;
-      if (!Array.isArray(run.samples) || !Array.isArray(run.arms)) throw new Error("it has no arms or samples");
-      return run;
-    } catch (e) {
-      throw new UsageError(`${ref} is not a saved run: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-  const run = await loadRun(ref);
-  if (!run) throw new UsageError(`No run "${ref}". Use "latest", an id from \`tejrouter runs\`, or a path to a run's JSON file.`);
-  return run;
-}
-
-function parseArms(flags: Flags): BenchRunConfig["arms"] {
-  const statuses = providerStatuses();
-  const ids = statuses.map((p) => p.id).join(", ");
-  if (!flags.routers) {
-    const real = statuses.filter((p) => p.configured && !p.simulated);
-    const pick = real.length ? real : statuses.filter((p) => p.simulated);
-    if (!real.length) console.error("No router has a key yet, so this run uses the two offline practice routers. Add keys to .env.local to test real ones.\n");
-    return pick.map((p) => ({ providerId: p.id }));
-  }
-  return list(flags.routers).map((entry) => {
-    const eq = entry.indexOf("=");
-    const providerId = eq < 0 ? entry : entry.slice(0, eq).trim();
-    const model = eq < 0 ? "" : entry.slice(eq + 1).trim();
-    const r = resolveProvider(providerId);
-    if (!r) throw new UsageError(`Unknown router "${providerId}". Routers: ${ids}.`);
-    if (!isConfigured(r)) {
-      const need = [!r.apiKey && r.spec.keyEnvs[0], !r.baseUrl && r.spec.baseUrlEnv].filter(Boolean).join(" and ");
-      throw new UsageError(`${r.spec.name} is not set up: add ${need} to .env.local.`);
-    }
-    if (!model && !r.defaultModel) throw new UsageError(`${r.spec.name} has no default model: set ${r.spec.modelEnv} or use ${providerId}=<model>.`);
-    return { providerId, ...(model ? { model } : {}) };
-  });
 }
 
 function gateOptions(flags: Flags, hasBaseline: boolean): GateOptions {
@@ -230,10 +124,6 @@ async function finish(run: BenchRun, flags: Flags, baseline: BenchRun | null, sa
     if (files.length) console.log(`\n${files.join("\n")}`);
   }
   return gate && !gate.passed ? 1 : 0;
-}
-
-function colorOn(stream: NodeJS.WriteStream): boolean {
-  return Boolean(stream.isTTY) && !process.env.NO_COLOR;
 }
 
 /** Progress on stderr: one line redrawn in a terminal, a line every tenth of the run elsewhere. */
