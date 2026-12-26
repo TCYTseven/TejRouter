@@ -7,7 +7,7 @@ import { formatTarget, parseTarget } from "@/lib/routes/targets";
 import { promptText } from "@/lib/routes/text";
 import type { RoutesFile } from "@/lib/routes/types";
 import type { Usage } from "@/lib/types";
-import { callAsChat, cannotHonour, isTextOnly, messageTexts, networkError, plainMessages, streamOf, stringsIn, type ChatBody } from "./adapt";
+import { callAsChat, cannotHonour, isTextOnly, messageTexts, networkError, plainMessages, RouterError, streamOf, stringsIn, type ChatBody } from "./adapt";
 import { DONE, readEvents, sseData, type EventReader, type SseEvent } from "./sse";
 import type { FailedAttempt, RouteReason, TrafficRecord } from "./types";
 
@@ -140,19 +140,33 @@ const ABOUT = {
   /** What the prompt says. Another router should not be asked the same thing. */
   prompt: /content[ _-]?(policy|filter|management)|(usage|safety) polic|policy[ _]violation|invalid[ _]prompt|guardrail|moderation|flagged/i,
   /** The key or the credits this router was called with, which the caller cannot do anything about. */
-  account: /api[ _]key (is )?(not valid|invalid)|(invalid|incorrect)[ _](x-)?api[ _-]?key|credit balance is too low|budget[ _](has been )?exceeded|insufficient[ _](quota|credits|balance)/i,
+  account: new RegExp(
+    [
+      "api[ _]key (is |has )?(not valid|invalid|expired)|(invalid|incorrect|expired)[ _](x-)?api[ _-]?key",
+      "credit balance is too low|insufficient[ _](quota|credits|balance)|budget[ _](has been )?exceeded|usage limits?\\b|billing[ _]hard[ _]limit",
+      "(organization|account) (is|has been) (disabled|deactivated|suspended)",
+    ].join("|"),
+    "i",
+  ),
   /** The model, which the routes chose: it does not exist (any more), or the prompt is longer than it can take. */
   target: new RegExp(
     [
       "not a valid model|(invalid|unknown|unsupported|no such)[ _]model|model[ _]not[ _](found|available|supported)",
       "model\\b.{0,100}\\b(not exist|not found|not available|not supported|isn.t supported|decommissioned|deprecated|retired|removed)",
-      "model identifier is invalid|not work with the specified model|llm provider not provided",
-      "context[ _](length|window|size|limit)|(prompt|input) is too long|maximum (prompt|model) length|input token count|too many tokens",
+      "model identifier is invalid|not work with the specified model|llm provider not provided|模型不存在",
+      "context[ _](length|window|size|limit)|(prompt|input) is too long|maximum (prompt|model) length|model token limit|input token count|too many tokens",
       "must have less than \\d+ tokens|inputs\\W+tokens\\b.{0,40}\\bmust be",
     ].join("|"),
     "i",
   ),
 };
+
+/**
+ * Words that say nothing about what went wrong: Python servers go on with the input an error is about, Bedrock starts each
+ * message with "The model", and Groq explains the limit of `max_tokens`, which the app chose, with the context window.
+ */
+const withoutFrame = (said: string) =>
+  said.replace(/['"]input['"]\s*:[^]*/, "").replace("The model returned the following errors:", "").replace(/`max_tokens` is less than the `context_window`/, "");
 
 /** What the router says itself in an error, or in the body it came in. The rest may repeat the prompt, which can be about models too. */
 function saidIn(e: any): string {
@@ -163,13 +177,12 @@ function saidIn(e: any): string {
     } catch {
       // Not JSON: the text itself is the message.
     }
-    // Validation errors of Python servers go on with the input they are about.
-    return e.replace(/['"]input['"]\s*:[^]*/, "");
+    return withoutFrame(e);
   }
   if (Array.isArray(e)) return e.map(saidIn).join("\n");
   if (!e || typeof e !== "object") return "";
   const field = e.param ?? (Array.isArray(e.loc) ? e.loc.at(-1) : null);
-  const own = [e.code, e.type, e.message, e.msg].filter((v) => typeof v === "string").map((v) => v.replace(/['"]input['"]\s*:[^]*/, ""));
+  const own = [e.code, e.type, e.message, e.msg].filter((v) => typeof v === "string").map(withoutFrame);
   return [field === "model" ? "invalid model" : "", ...own, ...[e.error, e.detail, e.metadata?.raw].map(saidIn)].join("\n");
 }
 
@@ -195,7 +208,8 @@ function errorIn(reply: any, mask: Mask): Problem | null {
   const said = asText(e.message ?? e, Infinity) ?? "unknown error";
   const kind = `${e.code} ${e.type}`;
   const about = aboutWhat(e);
-  const isRefusal = about === "prompt" || about === "target" || (about === null && /invalid_request/i.test(kind));
+  // "The content filter timed out" is a fault of the server.
+  const isRefusal = !/server|internal|api_error|overloaded|unavailable|timeout/i.test(kind) && (about === "prompt" || about === "target" || (about === null && /invalid_request/i.test(kind)));
   const status = code >= 400 && code <= 599 ? code : /rate.?limit/i.test(kind) ? 429 : isRefusal ? 400 : null;
   return { status, ...inWords(mask(said)), brief: briefly(status ? `error ${status}` : "error", e) };
 }
@@ -218,7 +232,7 @@ function httpError(status: number, text: string): Problem {
 /** An error that shares this many letters and digits in a row with the prompt is quoting it. */
 const QUOTE_LENGTH = 12;
 /** The same for writing where a character is a word or most of one. */
-const DENSE_QUOTE_LENGTH = 4;
+const DENSE_QUOTE_LENGTH = 8;
 const DENSE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const ALL_DENSE = new RegExp(`^${DENSE.source}+$`, "u");
 /** Looking through a longer prompt would hold up every other request. */
@@ -731,9 +745,10 @@ export function createGateway(opts: GatewayOptions): Gateway {
       const work = send(target, model, body, call).then((res) => firstReply(res, body.stream === true, call, mask, pinned));
       return { outcome: await call.within(work, timeoutMs), model, target };
     } catch (e) {
-      // It may hold a router's own words, see callAsChat.
-      const error = { message: e instanceof Error ? e.message : String(e) };
-      return { outcome: judgeReply({ error }, new Headers(), maskOf(target), pinned)!, model, target };
+      const message = e instanceof Error ? e.message : String(e);
+      const mask = maskOf(target);
+      const outcome = e instanceof RouterError ? judgeReply({ error: { message } }, new Headers(), mask, pinned)! : { type: "failed" as const, status: null, ...inWords(mask(message)), brief: "error" };
+      return { outcome, model, target };
     }
   }
 

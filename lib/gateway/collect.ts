@@ -320,13 +320,20 @@ export type Label = Pick<CollectedTask, "id" | "category" | "expected"> & { by: 
 /** A text that a model answers this many prompts of one kind with is a label rather than a name or a fact. */
 const LABEL_PROMPTS = 3;
 
-/** Whether a prompt lists `label` as one of the answers to give: 'High or very high', but not 'a very high wall'. */
+const EDGE = String.raw`[,.;:/|="'\x60*()\[\]{}<>?!\n]|\s[-–—]|\b(?:or|and|vs|to`;
+const BEFORE = String.raw`(?:^|\n)\s*[-•\d.)]*|${EDGE}|use|say|answer|reply|with|either)\b`;
+const AFTER = String.raw`$|${EDGE}|if|for|when|means|priority|severity|risk|level)\b`;
+
+/** Whether a prompt lists `label` as one of the answers to give: "high or very high", but not "a very high wall". */
 function offers(prompt: string, label: string): boolean {
   const words = label.split(/[\s_-]+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const edge = String.raw`[,.;:/|"'\x60*()\[\]{}<>?!\n]|\b(?:or|and|vs)\b`;
-  return new RegExp(`(?:^|${edge}|\\n\\s*[-•\\d]+)[^\\S\\n]*${words.join("[\\s_-]+")}[^\\S\\n]*(?:$|${edge})`, "i").test(prompt);
+  return new RegExp(`(?:${BEFORE})[^\\S\\n]*${words.join("[\\s_-]+")}[^\\S\\n]*(?:${AFTER})`).test(prompt);
 }
 
+/** Whether a prompt offers a label and a longer one that has it inside, as two answers to choose from. */
+const offersBoth = (prompt: string, label: string, longer: string) => offers(prompt, longer) && offers(prompt.replaceAll(longer, " "), label);
+
+/** The messages in the form of normalizeText, line by line. */
 const promptOf = ({ system = "", prompt = "", messages = [] }: CollectedTask) => [system, prompt, ...messages.map((m) => m.content)].join("\n").split("\n").map(normalizeText).join("\n");
 
 /**
@@ -369,7 +376,10 @@ export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
     const label = normalizeText(task.expected);
     const prompt = promptOf(task);
     const denied = ["not ", "non-", "non ", "no "].map((no) => no + label);
-    const offered = [...denied, ...(inUse.get(task.category) ?? [])].filter((other) => other !== label && containsPhrase(other, label) && offers(prompt, other));
+    const offered = [
+      ...denied.filter((other) => offers(prompt, other)),
+      ...[...(inUse.get(task.category) ?? [])].filter((other) => other !== label && other.includes(label) && containsPhrase(other, label) && offersBoth(prompt, label, other)),
+    ];
     const others = new Set([...(given?.none ?? []), ...[...(negations.get(label) ?? []), ...(longer.get(inKind(task.category, label)) ?? []), ...offered].map((other) => texts.get(other) ?? other)]);
     if (others.size === (given?.none ?? []).length) continue;
     const grader = onlyPhrase(task.expected, [...others]);
@@ -380,26 +390,70 @@ export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
 /** Whether the grader of a task accepts a reply. Collected tasks hold no code, which is all that grading needs more for. */
 const accepts = (task: CollectedTask, reply: string) => gradeWith(taskOf({ expected: task.expected, grader: task.grader }), reply, () => ({ passed: 0, total: 1, failures: [] })).correct;
 
+/** Words that make another answer of the one they are added to. */
+const CHANGES_ANSWER =
+  /^(?:not|non|no|never|neither|without|very|extremely|highly|super|ultra|too|more|most|less|least|partially|partly|mostly|mainly|slightly|somewhat|fairly|quite|rather|almost|nearly|moderately|semi|half|false|anti|or|and|but|hundred|thousand|million|billion|trillion|am|pm|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sept?(ember)?|oct(ober)?|nov(ember)?|dec(ember)?)$/;
+
+/** What a longer answer adds to a shorter one, in words, or null when it is not a longer wording of it. */
+function wordsAdded(long: string, short: string | number): string[] | null {
+  const text = normalizeText(long);
+  let rest: string;
+  if (typeof short === "number") {
+    // An amount with its unit, such as "42 km". The year of a date and one end of a range are other answers.
+    const m = /^(\S*\d)\s?(\p{L}+(?: \p{L}+)?)$/u.exec(text);
+    if (!m || numberAnswer(m[1])?.expected !== short) return null;
+    rest = m[2];
+  } else {
+    const phrase = normalizeText(short);
+    if (!containsPhrase(text, phrase)) return null;
+    rest = text.replace(phrase, " ");
+  }
+  const words = rest.match(/[\p{L}\p{N}]+/gu) ?? [];
+  return words.some((w) => CHANGES_ANSWER.test(w)) ? null : words;
+}
+
+/** An answer in words or a number, as opposed to a JSON object or the letter of a choice. */
+const plainAnswer = ({ expected, grader }: CollectedTask) =>
+  (typeof expected === "string" || typeof expected === "number") && !(typeof grader === "object" && grader.kind === "choice") ? expected : null;
+
+function sameAnswer(a: Answered, b: Answered): boolean {
+  const [x, y] = [plainAnswer(a.task), plainAnswer(b.task)];
+  // A reply may name the other answer on the way to its own, so what was taken from it is compared where that says enough.
+  if (x === null || y === null) return accepts(a.task, b.reply) || accepts(b.task, a.reply);
+  if (!accepts(a.task, String(y)) && !accepts(b.task, String(x))) return false;
+  if (typeof x === "number" && typeof y === "number") return true;
+  const [long, short] = typeof x === "string" && (typeof y === "number" || x.length > y.length) ? [x, y] : [String(y), x];
+  return wordsAdded(long, short) !== null;
+}
+
 /**
  * Compares what the app was told with what a reference model says to the same prompts, both told apart from the other
- * labels already. The reference has the last word on what is right, but where both mean the same, the shorter wording
- * becomes the expected answer: "High" is in "High priority" as well, and not the other way round.
+ * labels already. The answer of the reference counts. Where it only repeats words of the question next to what the app
+ * was told, the shorter wording is expected: a model that says "High" is as right as one that says "High priority".
  */
 export function settle(app: Answered[], reference: Answered[]): { tasks: CollectedTask[]; agreed: number } {
   const own = new Set(reference.map(({ task }) => labelKey(task)));
   let agreed = 0;
-  const tasks = reference.map(({ task, reply }, i) => {
-    const theirs = app[i];
-    if (!accepts(theirs.task, reply) && !accepts(task, theirs.reply)) return task;
+  const tasks = reference.map((theirs, i) => {
+    const { task } = theirs;
+    if (!sameAnswer(app[i], theirs)) return task;
     agreed++;
-    const [short, long] = [theirs.task.expected, task.expected];
-    const shorter = typeof long === "string" && accepts(theirs.task, reply) && (typeof short === "number" || (typeof short === "string" && normalizeText(short).length < normalizeText(long).length));
-    // A model that says "High" to one prompt and "Very high" to another means two things by them.
-    if (!shorter || own.has(labelKey(theirs.task))) return task;
-    const { expected: _e, grader: _g, ...rest } = task;
+    const [short, long] = [plainAnswer(app[i].task), plainAnswer(task)];
+    // A model that says "High" to one prompt and "High priority" to another may mean two things by them.
+    if (short === null || typeof long !== "string" || own.has(labelKey(app[i].task))) return task;
+    const words = wordsAdded(long, short);
+    if (!words?.length) return task;
+    if (typeof short === "string") {
+      const [prompt, all, part] = [promptOf(task), normalizeText(long), normalizeText(short)];
+      if (!words.every((w) => containsPhrase(prompt, w))) return task;
+      // "Support" is not enough when the prompt has both "Technical support" and "Billing support".
+      const rest = prompt.replaceAll(all, " ");
+      if (rest !== prompt && containsPhrase(rest, part) && !offers(rest, part)) return task;
+    }
+    const { expected: _e, grader: _g, ...fields } = task;
     void _e;
     void _g;
-    return { ...rest, expected: short, ...(theirs.task.grader ? { grader: theirs.task.grader } : {}) };
+    return { ...fields, expected: short, ...(app[i].task.grader ? { grader: app[i].task.grader } : {}) };
   });
   return { tasks, agreed };
 }
@@ -469,8 +523,8 @@ export function collectTasks(records: TrafficRecord[], opts: { limit?: number } 
     labels.push({ id, category, expected: answer.expected, by: r.servedModel ?? r.target ?? "" });
   }
 
-  tellLabelsApart(candidates, labels);
   const chosen = spread(candidates, limit);
+  tellLabelsApart(chosen, labels);
   skip(`over the limit of ${limit} tasks`, candidates.length - chosen.length);
   return {
     tasks: chosen.map((c) => c.task),

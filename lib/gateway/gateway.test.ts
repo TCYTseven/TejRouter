@@ -466,6 +466,8 @@ describe("a 400 or 422", () => {
     ["a model that needs another plan", (res) => sendJson(res, 400, { error: { message: "Invocation of model ID acme.large-v1:0 with on-demand throughput isn\u2019t supported." } })],
     ["a model for another endpoint", (res) => sendJson(res, 400, { error: { message: "The chatCompletion operation does not work with the specified model, acme-codex.", code: "OperationNotSupported" } })],
     ["a model without a provider", (res) => sendJson(res, 400, { error: { message: "LLM Provider NOT provided. Pass in the LLM provider you are trying to call. You passed model=foo", code: "400" } })],
+    ["a model's token limit", (res) => sendJson(res, 400, { error: { message: "Invalid request: Your request exceeded model token limit: 8192", type: "invalid_request_error" } })],
+    ["a model that does not exist, in Chinese", (res) => sendJson(res, 400, { error: { code: "1211", message: "模型不存在，请检查模型代码。" } })],
     ["a model named only by where the error is", (res) => sendJson(res, 422, { detail: [{ type: "value_error", loc: ["body", "model"], msg: "Value error, 'foo' cannot be used" }] })],
     ["the same inside a 200 reply", (res) => sendJson(res, 200, { error: { ...tooLong, code: 400 } })],
     ["the same inside a 200 reply, with only its code in words", (res) => sendJson(res, 200, { error: tooLong })],
@@ -526,6 +528,8 @@ describe("a 400 or 422", () => {
     ["a refusal with the prompt next to it", { error: { message: "Content policy violation", code: "content_policy_violation", input: aboutModels } }],
     ["a validation error that lists the input", { detail: [{ type: "less_than_equal", loc: ["body", "top_p"], msg: "Input should be at most 1", input: { messages: [aboutModels] } }] }],
     ["a refusal with the prompt in its message", { error: { message: `Your request was blocked by the content policy: "${aboutModels}"`, type: "invalid_request_error", code: "content_policy_violation" } }],
+    ["a limit on the length of the reply", { error: { message: "`max_tokens` must be less than or equal to `8192`, the maximum value for `max_tokens` is less than the `context_window` for this model", type: "invalid_request_error" } }],
+    ["a parameter the model does not take", { message: 'The model returned the following errors: "thinking.type.enabled" is not supported here. Use "thinking.type.adaptive".' }],
     ["a refusal in a single sentence", { error: `Violated guardrail policy: ${aboutModels}` }],
     ["a message that lists the input", { object: "error", message: `[{'type': 'less_than_equal', 'loc': ('body', 'top_p'), 'msg': 'Input should be at most 1', 'input': {'messages': [{'role': 'user', 'content': '${aboutModels}'}]}}]`, code: 400 }],
     ["a provider's error that repeats the input", { error: { message: "Provider returned error", code: 400, metadata: { raw: JSON.stringify({ error: { message: "Flagged", input: aboutModels } }) } } }],
@@ -555,10 +559,27 @@ describe("a 400 or 422", () => {
     expect(gateway.status().coolingDown).toEqual([]);
   });
 
+  it("is not what a failure of the network or the server counts as, whatever words are in it", async () => {
+    const spare = await upstream(ok("saved"));
+    const offline = async () => Promise.reject(new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND guardrails.example") }));
+    const busy = await upstream((res) => sendJson(res, 200, { error: { type: "server_error", code: "server_error", message: "The content filter service timed out, please retry" } }));
+    for (const first of [routerAt("ramp", "http://guardrails.example", { fetch: offline as typeof fetch }), routerAt("openrouter", "http://guardrails.example", { fetch: offline as typeof fetch }), routerAt("openrouter", busy.url)]) {
+      const id = first.spec.id;
+      const { ask, records, gateway } = gatewayOver({ [id]: first, requesty: routerAt("requesty", spare.url) }, { routes: routesTo(`${id}=small`, B) });
+      for (let i = 0; i < 3; i++) expect((await ask({})).headers.get("x-tejrouter-target")).toBe(B);
+      expect(records[0].failed[0].status).toBe(null);
+      expect(gateway.status().coolingDown).toHaveLength(1);
+    }
+  });
+
   const accounts: [string, object][] = [
     ["a key that is not valid", [{ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT" } }]],
     ["an incorrect key", { code: "Client specified an invalid argument", error: "Incorrect API key provided: xa***ab." }],
     ["a spent budget", { error: { message: "Budget has been exceeded! Current cost: 10.2, Max budget: 10.0", type: "budget_exceeded", code: "400" } }],
+    ["an expired key", [{ error: { code: 400, message: "API key expired. Please renew the API key.", status: "INVALID_ARGUMENT" } }]],
+    ["a usage limit", { type: "error", error: { type: "invalid_request_error", message: "You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC." } }],
+    ["a billing limit", { error: { message: "Billing hard limit has been reached", type: "invalid_request_error", code: "billing_hard_limit_reached" } }],
+    ["a disabled account", { type: "error", error: { type: "invalid_request_error", message: "This organization has been disabled." } }],
     ["an empty account", { type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the API. Please go to Plans & Billing." } }],
   ];
   it.each(accounts)("is a failure of the target when it is about %s", async (_name, said) => {
@@ -1069,6 +1090,28 @@ describe("callers", () => {
       const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { record: true });
       await ask({ messages });
       expect(records[0].error).toBe(`HTTP 400: Flagged: ${secret}`);
+    });
+
+    it("do not cost the log an error next to a large file", async () => {
+      const said = "The provider is overloaded, try again later";
+      const up = await upstream((res) => sendJson(res, 503, { error: { message: said } }));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
+      const bytes = "iVBORw0KGgoAAAANSUhEUg".repeat(15_000);
+      const lines = bytes.replace(/.{76}/g, "$&\n");
+      const files = [
+        ...["data:image/png;base64,", "data:image;base64,", "data:image/*;base64,", "data:;base64,"].map((start) => ({ type: "image_url", image_url: { url: start + bytes } })),
+        { type: "input_audio", input_audio: { data: lines, format: "wav" } },
+      ];
+      for (const f of files) await ask({ messages: [{ role: "user", content: [{ type: "text", text: "What is this?" }, f] }] });
+      expect(records.map((r) => r.failed[0].error)).toEqual(files.map(() => `HTTP 503: ${said}`));
+    });
+
+    it("do not cost the log an error with a stock phrase of the language", async () => {
+      const [asked, said] = ["帮我写一封邮件，通知客户系统正在维护，请稍后再试。", "该模型当前访问量过大，请稍后再试"];
+      const up = await upstream((res) => sendJson(res, 503, { error: { message: said } }));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
+      await ask({ messages: [{ role: "user", content: asked }] });
+      expect(records[0].failed[0].error).toBe(`HTTP 503: ${said}`);
     });
 
     it("do not cost the log an error that says something else", async () => {

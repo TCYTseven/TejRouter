@@ -250,11 +250,20 @@ describe("learnRoutes", () => {
     }
   });
 
-  it("does not split for a time saving that may be chance", () => {
-    // Each is a little faster on one kind. What saves time on average is that two slow calls more hit one of them than the other.
+  it("still finds a clear saving when some calls of each model hang", () => {
+    const hangs = (at: number, i: number) => i % 16 === at; // 5 of 80 calls
     const arms: FakeArm[] = [
-      { target: "openrouter=a", p: () => 1, latencyMs: (kind, i) => ([0, 2, 4, 6].includes(i) ? 20_000 : kind === "sql" ? 990 : 1000) },
-      { target: "requesty=b", p: () => 1, latencyMs: (kind, i) => ([1, 3, 5, 7, 8, 10].includes(i) ? 20_000 : kind === "sql" ? 1000 : 991) },
+      { target: "openrouter=a", p: () => 1, latencyMs: (kind, i) => (hangs(3, i) ? 60_000 : kind === "sql" ? 3000 : 1000) },
+      { target: "requesty=b", p: () => 1, latencyMs: (kind, i) => (hangs(8, i) ? 60_000 : kind === "sql" ? 1000 : 3000) },
+    ];
+    expect(learnRoutes(fakeRun(arms, { n: 80, kinds: ["support", "sql"] }), { prefer: "speed" }).report.strategy).toBe("by-kind");
+  });
+
+  it("does not split for a time saving that may be chance", () => {
+    // Each is a little faster on one kind. What saves time on average is that four slow calls more hit one of them than the other.
+    const arms: FakeArm[] = [
+      { target: "openrouter=a", p: () => 1, latencyMs: (kind, i) => ([0, 2, 4, 6, 8, 10, 12].includes(i) ? 2900 : kind === "sql" ? 990 : 1000) },
+      { target: "requesty=b", p: () => 1, latencyMs: (kind, i) => ([1, 3, 5, 7, 9, 14, 16, 18].includes(i) ? 2900 : kind === "sql" ? 1000 : 991) },
     ];
     const { report } = learnRoutes(fakeRun(arms, { n: 40, kinds: ["support", "sql"] }), { prefer: "speed" });
     expect(report.strategy).toBe("single");

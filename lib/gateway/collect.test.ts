@@ -3,7 +3,7 @@ import { parseTasksFile } from "@/lib/bench/custom";
 import { grade } from "@/lib/bench/graders";
 import { mulberry32, randInt } from "@/lib/stats/rng";
 import type { ChatMessage } from "@/lib/types";
-import { collectTasks, gradeableAnswer, tellLabelsApart, toJsonl } from "./collect";
+import { collectTasks, gradeableAnswer, settle, tellLabelsApart, toJsonl, type CollectedTask } from "./collect";
 import type { TrafficRecord } from "./types";
 
 let n = 0;
@@ -294,6 +294,36 @@ describe("collectTasks", () => {
     expect(scores(tasks, `${level} Item 0`, ["high", "very high"])).toEqual([1, 0]);
   });
 
+  it.each([
+    "Rate it:\n- High - serious\n- Very high - outage\nTicket",
+    "1 = low, 2 = high, 3 = very high. Ticket",
+    "low = 1, high = 2, very high = 3. Ticket",
+    "Somewhere from low to high to very high. Ticket",
+    "Use high for bugs, very high for outages. Ticket",
+    "Say high, or very high if it blocks work. Ticket",
+    "Is this a low, medium, high or very high priority ticket? Ticket",
+    "Answer either high or very high. Ticket",
+  ])("sees both answers in %j", (question) => {
+    const { tasks } = collectTasks([record(`${question} 1`, "High"), record(`${question} 2`, "Very high")]);
+    expect(scores(tasks, `${question} 1`, ["High", "Very high"])).toEqual([1, 0]);
+  });
+
+  it.each([
+    ["one of the labels in full", "Classify as one of: high priority, medium priority, low priority. T", "High", "High priority"],
+    ["a label of two words", "Intent, one of: refund request, order status, other. T", "Refund", "Refund request"],
+    ["a fuller answer from the text", "Which city was this invoice issued in? Acme, 5 Rue de la Paix, Paris, France. Invoice", "Paris", "Paris, France"],
+  ])("still accepts %s, which the prompt has and the shorter one not", (_name, question, short, long) => {
+    const { tasks } = collectTasks([record(`${question} 1`, short), record(`${question} 2`, long)]);
+    expect(scores(tasks, `${question} 1`, [short, long])).toEqual([1, 1]);
+  });
+
+  it("stays quick when thousands of prompts have different short answers", () => {
+    const records = Array.from({ length: 4000 }, (_, i) => record(`Give the name of the sender of message ${i}`, `Sender ${i.toString(36)}`));
+    const started = performance.now();
+    expect(collectTasks(records).tasks).toHaveLength(50);
+    expect(performance.now() - started).toBeLessThan(3000);
+  }, 60_000);
+
   it("still accepts a longer wording that the prompt has in passing", () => {
     const question = "Is this a high priority ticket? High or low.";
     const { tasks } = collectTasks([record(question, "High"), record("Another ticket", "High priority", { servedModel: "b" })]);
@@ -313,6 +343,52 @@ describe("collectTasks", () => {
     expect(collectTasks([record("Provide the name of the author of Emma.", "Jane Austen")]).tasks).toHaveLength(1);
     expect(collectTasks([record("Create a JSON object with the name and age.", '{"name": "Ana", "age": 3}')]).tasks).toHaveLength(1);
   });
+});
+
+describe("settling between the app and a reference model", () => {
+  const between = (prompt: string, appReply: string, referenceReply: string) => {
+    const side = (reply: string) => {
+      const chat: ChatMessage[] = [{ role: "user", content: prompt }];
+      const answer = gradeableAnswer(reply, chat);
+      if (!answer) throw new Error(`nothing taken from ${reply}`);
+      return { task: { id: "x", category: "k", prompt, ...answer } as CollectedTask, reply };
+    };
+    const [app, reference] = [side(appReply), side(referenceReply)];
+    tellLabelsApart([app, reference], [{ ...app.task, by: "app" }, { ...reference.task, by: "reference" }]);
+    const { tasks, agreed } = settle([app], [reference]);
+    return [tasks[0].expected, agreed];
+  };
+
+  const same: [string, string, string, string | number][] = [
+    ["What priority does ticket 1 have?", "High", "High priority", "High"],
+    ["What is the sentiment of this review?", "Negative", "Negative sentiment", "Negative"],
+    ["Classify as one of: high priority, medium priority, low priority.", "High", "High priority", "High"],
+    ["Is this a high priority ticket? High or low.", "High", "High priority", "High"],
+    ["How many days are in 2 weeks?", "14", "14 days", 14],
+    ["How far is it?", "42", "42 km", 42],
+    ["Capital of France?", "Paris", "Paris, France", "Paris"],
+    ["What does it cost?", "$45.20", "45.20 USD", 45.2],
+  ];
+  it.each(same)("%s Takes the shorter wording: %s for %s", (prompt, app, reference, expected) => expect(between(prompt, app, reference)).toEqual([expected, 1]));
+
+  const kept: [string, string, string, string | number, number][] = [
+    // The same answer, where the longer wording says more than the question did.
+    ["Where is the Louvre?", "Paris", "Paris, France", "Paris, France", 1],
+    ["Which team? Billing Support, Technical Support or Sales.", "Support", "Technical Support", "Technical Support", 1],
+    ["What is 6*7? A) 36 B) 42 C) 48", "42", "B) 42", "B", 1],
+    ["How many days are in 2 weeks?", "14 days", "14", 14, 1],
+    // Another answer, in spite of a word in common.
+    ["Which planet is larger, Jupiter or Saturn?", "Saturn", "Between Jupiter and Saturn, the larger planet is **Jupiter**.", "Jupiter", 0],
+    ["Which planet is larger, Jupiter or Saturn?", "Between Jupiter and Saturn, the larger planet is **Saturn**.", "Jupiter", "Jupiter", 0],
+    ["What is the capital of Australia, Sydney or Canberra?", "Sydney", "Canberra (not Sydney)", "Canberra (not Sydney)", 0],
+    ["How compliant is this policy?", "Compliant", "Partially compliant", "Partially compliant", 0],
+    ["What is the risk?", "High", "Very high", "Very high", 0],
+    ["When was the company founded?", "2019", "March 2019", "March 2019", 0],
+    ["When was it?", "1969", "July 20, 1969", "July 20, 1969", 0],
+    ["How many people work there?", "50", "11-50", "11-50", 0],
+    ["How many people live there?", "42", "42 million", "42 million", 0],
+  ];
+  it.each(kept)("%s Keeps the reference's answer: %s for %s", (prompt, app, reference, expected, agreed) => expect(between(prompt, app, reference)).toEqual([expected, agreed]));
 });
 
 describe("fields of a JSON reply", () => {

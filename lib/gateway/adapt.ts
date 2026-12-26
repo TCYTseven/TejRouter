@@ -35,12 +35,12 @@ export function messageTexts(messages: unknown[]): string[] {
 
 /** Fields of a message that hold a word of the protocol or a file's bytes, unless there is a space in them. */
 const NOT_WRITTEN = new Set(["role", "type", "detail", "format", "data"]);
-const DATA_URL = /^data:[\w.+-]+\/[\w.+-]+[;,]/i;
+const DATA_URL = /^data:(?:[^\s,]*;base64,|[\w.+-]+\/[\w.+-]+[;,])/i;
 
 /** Everything in the messages that someone may have written: texts, links, file names and what tools were called with. */
 export function stringsIn(value: unknown, field = ""): string[] {
   if (typeof value === "number") return [String(value)];
-  if (typeof value === "string") return DATA_URL.test(value) || (NOT_WRITTEN.has(field) && !/\s/.test(value)) ? [] : [value];
+  if (typeof value === "string") return DATA_URL.test(value) || (NOT_WRITTEN.has(field) && !/[^\S\r\n]/.test(value)) ? [] : [value];
   if (!value || typeof value !== "object") return [];
   return Object.entries(value).flatMap(([key, v]) => [...(/\s/.test(key) ? [key] : []), ...stringsIn(v, key)]);
 }
@@ -98,6 +98,9 @@ export function cannotHonour(body: ChatBody, spec: ProviderSpec): string | null 
   if ("problem" in plain) problems.push(plain.problem);
   return problems.length ? problems.join(", ") : null;
 }
+
+/** What a router says went wrong in a reply that did not fail as such. */
+export class RouterError extends Error {}
 
 /** A network failure in words: fetch itself only says "fetch failed" and keeps the reason in `cause`. */
 export function networkError(e: unknown): string {
@@ -169,7 +172,8 @@ export async function callAsChat(target: RouterTarget, model: string, body: Chat
     return new Response(payload, { headers: out });
   };
   const failed = (r: ChatResult): Response => {
-    if (r.httpStatus == null || r.httpStatus < 400 || refusal == null) throw new Error(r.error ?? "no answer");
+    if (r.httpStatus != null && r.httpStatus < 400) throw new RouterError(r.error ?? "no answer");
+    if (r.httpStatus == null || refusal == null) throw new Error(r.error ?? "no answer");
     headers.delete("content-length");
     headers.delete("content-encoding");
     return new Response(refusal, { status: r.httpStatus, headers });

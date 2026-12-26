@@ -32,8 +32,8 @@ const FEW_TASKS = 50;
 const DEFAULT_MAX_LOSS = 0.02;
 /** Splitting by kind has to be at least this much cheaper or faster than one target for everything. */
 const MIN_SAVING = 0.1;
-/** Calls of an arm that are slower than this share of its calls count as if they had taken that long. */
-const SLOW_CALLS = 0.95;
+/** A call counts for at most this many times what is typical, so that those that hung do not decide which arm is faster. */
+const SLOW_CALL = 3;
 /** How sure it has to be that the accuracy given up for that stays within the limit. */
 const SURE = 0.8;
 
@@ -345,23 +345,16 @@ interface Trial {
 
 /** The time that sending each task to its own arm takes, as a share of what `alone` takes, over the tasks both answered. */
 function timeSaved(rows: TaskRow[], sent: number[], alone: number, seed: number): { ratio: number | null; sure: boolean } {
-  const caps = rows[0].outcomes.map((_, arm) => slowest(rows.flatMap((r) => r.outcomes[arm].latencies)));
-  const time = (row: TaskRow, arm: number) => mean(row.outcomes[arm].latencies.map((ms) => Math.min(ms, caps[arm])));
+  const secondSlowest = rows[0].outcomes.map((_, arm) => rows.flatMap((r) => r.outcomes[arm].latencies).sort((a, b) => b - a)[1] ?? Infinity);
+  // What is typical for each arm on each kind of task.
+  const typical = new Map([...groupByKind(rows)].map(([kind, set]) => [kind, rows[0].outcomes.map((_, arm) => median(set.flatMap((r) => r.outcomes[arm].latencies)))]));
+  const time = (row: TaskRow, arm: number) => mean(row.outcomes[arm].latencies.map((ms) => Math.min(ms, SLOW_CALL * typical.get(row.kind)![arm], secondSlowest[arm])));
   const timed = rows.map((row, i) => ({ row, arm: sent[i] })).filter(({ row, arm }) => row.outcomes[arm].latencies.length && row.outcomes[alone].latencies.length);
   if (!timed.length) return { ratio: null, sure: false };
   const [split, single] = [timed.map(({ row, arm }) => time(row, arm)), timed.map(({ row }) => time(row, alone))];
   // The upper end of an interval that leaves out 5% on each side.
   const { hi } = pairedBootstrapMeanDiff(split, single, { iterations: 2000, alpha: 0.1, seed: deriveSeed(seed, "learn-time") });
   return { ratio: ratioOf(mean(split), mean(single)), sure: hi < 0 };
-}
-
-/**
- * The longest that a call of an arm counts for: the 95th percentile of its own calls, and never the slowest of
- * them, so that one that hung does not decide which arm is faster.
- */
-function slowest(latencies: number[]): number {
-  const n = latencies.length;
-  return [...latencies].sort((a, b) => a - b)[Math.max(0, Math.min(Math.ceil(SLOW_CALLS * n) - 1, n - 2))];
 }
 
 function tryByKind(rows: TaskRow[], routable: Set<string>, overall: Evidence[], alone: number, best: number, prefer: Prefer, maxLoss: number, seed: number): Trial {
