@@ -138,6 +138,11 @@ describe("contains grader", () => {
     expect(grade(all, "Answer: Spain").score).toBe(0.5);
     expect(grade(all, "Answer: Portugal and Spain").correct).toBe(true);
   });
+
+  it("gives all or nothing when it is strict", () => {
+    const spam = t({ kind: "contains", all: ["spam"], none: ["not spam"], strict: true }, "spam");
+    expect(["Spam", "Answer: spam", "not spam", "ham", ""].map((reply) => grade(spam, reply).score)).toEqual([1, 1, 0, 0, 0]);
+  });
 });
 
 describe("json grader", () => {

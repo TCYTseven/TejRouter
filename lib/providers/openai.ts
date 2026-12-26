@@ -22,18 +22,19 @@ function pickRoutingHeaders(h: Headers): Record<string, string> {
 /**
  * Routers disagree on shapes: some send `provider` or `model` as an object
  * ({ name, slug, ... }) instead of a string. Everything shown in the UI must be text.
+ * An object without any such name is shown as JSON, up to `maxJson` characters of it.
  */
-export function asText(v: unknown): string | null {
+export function asText(v: unknown, maxJson = 200): string | null {
   if (v == null || v === "") return null;
   if (typeof v === "string") return v;
   if (typeof v === "number" || typeof v === "boolean") return String(v);
   if (typeof v === "object") {
     for (const k of ["name", "slug", "id", "model", "message"]) {
-      const inner = asText((v as Record<string, unknown>)[k]);
+      const inner = asText((v as Record<string, unknown>)[k], maxJson);
       if (inner) return inner;
     }
     try {
-      return JSON.stringify(v).slice(0, 200);
+      return JSON.stringify(v).slice(0, maxJson);
     } catch {
       return null;
     }
@@ -160,7 +161,8 @@ function responseText(r: any): string {
 export interface CallOptions {
   signal?: AbortSignal;
   onDelta?: (text: string) => void;
-  timeoutMs?: number;
+  /** Longest time for the whole call (default 120,000), or null when `signal` alone ends it. */
+  timeoutMs?: number | null;
   /** Error text when the key or base URL is missing (differs between .env.local and browser keys). */
   notConfiguredMessage?: string;
   noModelMessage?: string;
@@ -199,8 +201,9 @@ export async function callChatWith(
     return chatFailure(base, opts.noModelMessage ?? "No model: pick one in the UI", null);
   }
 
-  const timeout = AbortSignal.timeout(opts.timeoutMs ?? 120_000);
-  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  // A timeout signal, and all it is combined with, stays in memory until it fires.
+  const timeout = opts.timeoutMs === null ? undefined : AbortSignal.timeout(opts.timeoutMs ?? 120_000);
+  const signal = opts.signal && timeout ? AbortSignal.any([opts.signal, timeout]) : (opts.signal ?? timeout);
 
   const responsesApi = resolved.spec.api === "responses";
   const body = responsesApi ? responsesBody(requestedModel, req) : chatBody(requestedModel, req, resolved.spec.id);

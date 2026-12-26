@@ -48,6 +48,8 @@ export interface TargetUsage extends UsageTotals {
   target: string;
   /** Times it was tried or considered and could not answer, so the next target was tried. */
   failures: number;
+  /** Median time this target took to reply in full, without the attempts at others before it. */
+  medianLatencyMs: number | null;
 }
 
 /** The logged tokens priced as if one model had served them all. */
@@ -134,6 +136,9 @@ function totalsOf(records: TrafficRecord[]): UsageTotals {
   };
 }
 
+/** The time the target that answered took, of all the time the caller waited. */
+const ownLatency = (r: TrafficRecord) => Math.max(0, r.latencyMs - sum(finiteOnly(r.failed.map((f) => f.latencyMs))));
+
 const hasTokens = (r: TrafficRecord) => Number.isFinite(r.promptTokens) && Number.isFinite(r.completionTokens);
 
 function groupBy<K>(records: TrafficRecord[], keyOf: (r: TrafficRecord) => K): Map<K, TrafficRecord[]> {
@@ -189,7 +194,12 @@ export function summarizeUsage(records: TrafficRecord[], opts: { reference?: str
       .map(([kind, group]) => ({ kind, ...totalsOf(group) }))
       .sort((a, b) => b.requests - a.requests),
     byTarget: [...byTarget]
-      .map(([target, group]) => ({ target: target!, ...totalsOf(group), failures: failures.get(target!) ?? 0 }))
+      .map(([target, group]) => ({
+        target: target!,
+        ...totalsOf(group),
+        medianLatencyMs: medianOrNull(group.filter((r) => outcomeOf(r) === "answered").map(ownLatency)),
+        failures: failures.get(target!) ?? 0,
+      }))
       .sort((a, b) => b.requests - a.requests || b.failures - a.failures),
     reference: opts.reference ? estimateReference(records, opts.reference) : null,
   };

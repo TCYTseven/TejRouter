@@ -1,5 +1,5 @@
 import { parseTasksFile } from "@/lib/bench/custom";
-import { countWords, extractAnswerBlock, extractAnswerLine, gradeWith, normalizeText } from "@/lib/bench/grade-core";
+import { containsPhrase, countWords, extractAnswerBlock, extractAnswerLine, gradeWith, normalizeText } from "@/lib/bench/grade-core";
 import type { BenchTask, GraderSpec } from "@/lib/bench/types";
 import { hashString } from "@/lib/stats/rng";
 import type { ChatMessage } from "@/lib/types";
@@ -66,12 +66,19 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 /** The task as the benchmark will see it. */
 const taskOf = (answer: GradeableAnswer): BenchTask => parseTasksFile(JSON.stringify({ prompt: "?", ...answer })).tasks[0];
 
-/** True when the grader accepts the reply the answer came from, and does not accept just anything. */
+/**
+ * True when the grader accepts the reply the answer came from, and gives an empty one nothing. Only the
+ * fields of a JSON answer count one by one, so there "{}" may be partly right: a null matches a missing field.
+ */
 function gradesRight(answer: GradeableAnswer, reply: string): boolean {
   const task = taskOf(answer);
-  const right = (text: string) => gradeWith(task, text, () => ({ passed: 0, total: 1, failures: [] })).correct;
-  return right(reply) && !right("") && !right("{}");
+  const on = (text: string) => gradeWith(task, text, () => ({ passed: 0, total: 1, failures: [] }));
+  const nothing = (text: string) => (isObject(answer.expected) ? !on(text).correct : on(text).score === 0);
+  return on(reply).correct && nothing("") && nothing("{}");
 }
+
+/** Accepts replies that hold `text` and none of `others`. */
+const onlyPhrase = (text: string, others: string[]): GraderSpec => ({ kind: "contains", all: [text], none: others, strict: true });
 
 /** Words in a text. Scripts written without spaces count one per character. */
 const wordsIn = (s: string) => countWords(s.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/gu, " $& "));
@@ -213,7 +220,7 @@ function answerInLine(line: string): GradeableAnswer | string {
   if (!words) return WHY.unclear;
   const yesNo = /^(yes|no)(?:$|[,;:!–—]|\.(?!\s*\d)|\s[–—-])/i.exec(text);
   if (yesNo && words <= MAX_WORDS_AROUND && !/\b(?:I|you|your|we)\b/i.test(text)) {
-    return /yes/i.test(yesNo[1]) ? { expected: "Yes" } : { expected: "No", grader: { kind: "contains", all: ["No"], none: ["Yes"] } };
+    return /yes/i.test(yesNo[1]) ? { expected: "Yes" } : { expected: "No", grader: onlyPhrase("No", ["Yes"]) };
   }
   // "The capital of France is **Paris**." A single marked span at the end is the answer.
   const span = /^[^*`]+(?:\*\*([^*`]+)\*\*|`([^*`]+)`)$/.exec(text);
@@ -301,25 +308,57 @@ function promptFields(messages: ChatMessage[]): Pick<CollectedTask, "system" | "
   return { messages };
 }
 
-interface Candidate {
+/** A task and the reply its answer was taken from. */
+export interface Answered {
   task: CollectedTask;
   reply: string;
 }
 
+/** What one prompt was answered with, and by which model. */
+export type Label = Pick<CollectedTask, "id" | "category" | "expected"> & { by: string };
+
+/** A text that a model answers this many prompts of one kind with is a label rather than a name or a fact. */
+const LABEL_PROMPTS = 3;
+
 /**
- * "spam" also appears in "not spam", so the contains grader would accept the opposite label.
- * When the log shows both are labels, a reply with the negated one is not accepted.
+ * "spam" also appears in "not spam", and "high" in "very high", so the contains grader would accept the other
+ * label. Where both are in use, a reply with the longer one is not accepted. `labels` is where to look for them:
+ * every answer known for this traffic, also those of prompts that are not in `answered`.
  */
-function tellApartFromNegations(candidates: Candidate[]): void {
+export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
+  // By normalised label: how it is written, the negated labels made from it, and per kind and model the prompts it answers.
+  const texts = new Map<string, string>();
   const negations = new Map<string, Set<string>>();
-  for (const { task } of candidates) {
-    const m = typeof task.expected === "string" ? /^(?:not|non|no)[\s_-]+(.+)$/.exec(normalizeText(task.expected)) : null;
-    if (m) negations.set(m[1], (negations.get(m[1]) ?? new Set()).add(m[0]));
+  const uses = new Map<string, { category: string; prompts: Map<string, Set<string>> }>();
+  for (const { id, category, expected, by } of labels) {
+    if (typeof expected !== "string") continue;
+    const label = normalizeText(expected);
+    if (!texts.has(label)) texts.set(label, expected);
+    const plain = /^(?:not|non|no)[\s_-]+(.+)$/.exec(label)?.[1];
+    if (plain) negations.set(plain, (negations.get(plain) ?? new Set()).add(label));
+    const key = JSON.stringify([category, by]);
+    const { prompts } = uses.get(key) ?? { prompts: new Map<string, Set<string>>() };
+    uses.set(key, { category, prompts: prompts.set(label, (prompts.get(label) ?? new Set()).add(id)) });
   }
-  for (const { task, reply } of candidates) {
-    const none = typeof task.expected === "string" && !task.grader ? negations.get(normalizeText(task.expected)) : undefined;
-    if (!none) continue;
-    const grader: GraderSpec = { kind: "contains", all: [task.expected as string], none: [...none] };
+  // "Paris, France" is a fuller answer than "Paris", not another one, so both have to be labels. And they have to
+  // be labels of one model: "High" from one and "High priority" from another may well mean the same.
+  const longer = new Map<string, Set<string>>();
+  const inKind = (category: string, label: string) => JSON.stringify([category, label]);
+  for (const { category, prompts } of uses.values()) {
+    const known = [...prompts].filter(([, ids]) => ids.size >= LABEL_PROMPTS).map(([label]) => label);
+    for (const label of known) {
+      const others = known.filter((other) => other !== label && other.includes(label) && containsPhrase(other, label));
+      if (others.length) longer.set(inKind(category, label), new Set([...(longer.get(inKind(category, label)) ?? []), ...others]));
+    }
+  }
+
+  for (const { task, reply } of answered) {
+    const given = task.grader === "contains" ? undefined : task.grader;
+    if (typeof task.expected !== "string" || (given && given.kind !== "contains")) continue;
+    const label = normalizeText(task.expected);
+    const others = [...new Set([...(negations.get(label) ?? []), ...(longer.get(inKind(task.category, label)) ?? [])])];
+    if (!others.length) continue;
+    const grader = onlyPhrase(task.expected, [...(given?.none ?? []), ...others.map((other) => texts.get(other)!)]);
     if (gradesRight({ expected: task.expected, grader }, reply)) task.grader = grader;
   }
 }
@@ -333,14 +372,14 @@ function idFor(chat: string, taken: Set<string>): string {
 }
 
 /** Up to `limit` candidates, taking turns between kinds so a rare kind is not crowded out. Keeps their order. */
-function spread(candidates: Candidate[], limit: number): Candidate[] {
-  const byKind = new Map<string, Candidate[]>();
+function spread(candidates: Answered[], limit: number): Answered[] {
+  const byKind = new Map<string, Answered[]>();
   for (const c of candidates) {
     const group = byKind.get(c.task.category);
     if (group) group.push(c);
     else byKind.set(c.task.category, [c]);
   }
-  const chosen = new Set<Candidate>();
+  const chosen = new Set<Answered>();
   for (let round = 0; chosen.size < limit && chosen.size < candidates.length; round++) {
     for (const group of byKind.values()) if (chosen.size < limit && round < group.length) chosen.add(group[round]);
   }
@@ -349,15 +388,17 @@ function spread(candidates: Candidate[], limit: number): Candidate[] {
 
 /**
  * Tasks from recorded traffic, newest first, at most `limit` (default 50) spread over the kinds.
- * One per prompt, with the newest reply that can be checked. Every record that gave no task is
- * counted in `skipped` under one plain reason, most common first.
+ * One per prompt, with the newest reply that can be checked. `labels` has the answers of all of
+ * them, also those over the limit. Every record that gave no task is counted in `skipped` under
+ * one plain reason, most common first.
  */
-export function collectTasks(records: TrafficRecord[], opts: { limit?: number } = {}): { tasks: CollectedTask[]; skipped: { reason: string; count: number }[] } {
+export function collectTasks(records: TrafficRecord[], opts: { limit?: number } = {}): { tasks: CollectedTask[]; labels: Label[]; skipped: { reason: string; count: number }[] } {
   const { limit = 50 } = opts;
   const counts = new Map<string, number>();
   const skip = (reason: string, n = 1) => n > 0 && counts.set(reason, (counts.get(reason) ?? 0) + n);
 
-  const candidates: Candidate[] = [];
+  const candidates: Answered[] = [];
+  const labels: Label[] = [];
   const prompts = new Set<string>();
   const ids = new Set<string>();
   // Reversed before the stable sort, so of two records at the same time the later one counts as newer.
@@ -380,14 +421,17 @@ export function collectTasks(records: TrafficRecord[], opts: { limit?: number } 
     prompts.add(key);
     const id = idFor(key, ids);
     ids.add(id);
-    candidates.push({ task: { id, category: r.kind?.trim() || "unsorted", ...promptFields(chat), ...answer }, reply: r.reply });
+    const category = r.kind?.trim() || "unsorted";
+    candidates.push({ task: { id, category, ...promptFields(chat), ...answer }, reply: r.reply });
+    labels.push({ id, category, expected: answer.expected, by: r.servedModel ?? r.target ?? "" });
   }
 
-  tellApartFromNegations(candidates);
+  tellLabelsApart(candidates, labels);
   const chosen = spread(candidates, limit);
   skip(`over the limit of ${limit} tasks`, candidates.length - chosen.length);
   return {
     tasks: chosen.map((c) => c.task),
+    labels,
     skipped: [...counts].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
   };
 }

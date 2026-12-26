@@ -3,7 +3,7 @@ import { parseTasksFile } from "@/lib/bench/custom";
 import { grade } from "@/lib/bench/graders";
 import { mulberry32, randInt } from "@/lib/stats/rng";
 import type { ChatMessage } from "@/lib/types";
-import { collectTasks, gradeableAnswer, toJsonl } from "./collect";
+import { collectTasks, gradeableAnswer, tellLabelsApart, toJsonl } from "./collect";
 import type { TrafficRecord } from "./types";
 
 let n = 0;
@@ -34,12 +34,13 @@ function record(prompt: string | ChatMessage[], reply: string | undefined, over:
 }
 
 const expected = (reply: string) => gradeableAnswer(reply)?.expected;
-/** Does the answer taken from one reply accept another reply? */
-const accepts = (from: string, reply: string) => {
+/** What another reply scores against the answer taken from one reply. */
+const scored = (from: string, reply: string) => {
   const answer = gradeableAnswer(from);
   if (!answer) throw new Error(`nothing taken from ${from}`);
-  return grade(parseTasksFile(JSON.stringify({ prompt: "?", ...answer })).tasks[0], reply).correct;
+  return grade(parseTasksFile(JSON.stringify({ prompt: "?", ...answer })).tasks[0], reply);
 };
+const accepts = (from: string, reply: string) => scored(from, reply).correct;
 const reasons = (records: TrafficRecord[], limit?: number) => Object.fromEntries(collectTasks(records, { limit }).skipped.map((s) => [s.reason, s.count]));
 
 describe("gradeableAnswer", () => {
@@ -71,6 +72,11 @@ describe("gradeableAnswer", () => {
     expect(accepts("Yes.", "No, never.")).toBe(false);
     expect(expected("No. 10 Downing Street")).toBe("No. 10 Downing Street");
     expect(expected("Yes, I can help with that!")).toBeUndefined();
+  });
+
+  it("gives a wrong answer to a no nothing, also one that says neither yes nor no", () => {
+    for (const reply of ["No", "**No.**", "Answer: No", "no, never", "It depends on the country.\nNo"]) expect([reply, scored("No", reply).score]).toEqual([reply, 1]);
+    for (const reply of ["Yes", "Maybe", "", "{}", "I do not know", "I cannot help with that request", "Nothing", "No, because yes"]) expect([reply, scored("No", reply).score]).toEqual([reply, 0]);
   });
 
   it("reads the letter of a multiple choice answer", () => {
@@ -228,6 +234,62 @@ describe("collectTasks", () => {
     expect(tasks[0].grader).toBeUndefined();
   });
 
+  /** What each reply scores on the task made from `prompt`. */
+  const scores = (tasks: ReturnType<typeof collectTasks>["tasks"], prompt: string, replies: string[]) => {
+    const task = parseTasksFile(toJsonl(tasks.filter((t) => t.prompt === prompt))).tasks[0];
+    return replies.map((r) => grade(task, r).score);
+  };
+  const labelled = (kind: string, label: string, count: number) => Array.from({ length: count }, (_, i) => record(`${kind} ${label} ${i}`, label, { kind }));
+
+  it("gives no part of the score to the opposite label or to a reply without a label", () => {
+    const { tasks } = collectTasks([record("a", "Spam"), record("b", "not spam"), record("c", "Éligible"), record("d", "non éligible")]);
+    expect(scores(tasks, "a", ["spam", "Answer: **Spam**", "It is\nspam.", "not spam", "Not  Spam", "maybe", "", "spammy"])).toEqual([1, 1, 1, 0, 0, 0, 0, 0]);
+    expect(scores(tasks, "c", ["éligible", "eligible", "ÉLIGIBLE", "Non éligible", "non eligible"])).toEqual([1, 1, 1, 0, 0]);
+  });
+
+  it("does not mind accents that the expected answer does not have", () => {
+    const { tasks } = collectTasks([record("a", "eligible"), record("b", "non eligible"), record("c", "No")]);
+    expect(scores(tasks, "a", ["éligible", "E\u0301ligible", "non éligible"])).toEqual([1, 1, 0]);
+    expect(scores(tasks, "c", ["No", "No, it is not.", "Noël", "Yes and no", ""])).toEqual([1, 1, 0, 0, 0]);
+  });
+
+  it("does not accept a label that starts with a yes or no for the plain one", () => {
+    const { tasks } = collectTasks(["Yes", "Yes with conditions", "No", "No opinion"].flatMap((label) => labelled("poll", label, 3)));
+    expect(scores(tasks, "poll No 0", ["No", "No, never", "No opinion", "Yes", ""])).toEqual([1, 1, 0, 0, 0]);
+    expect(scores(tasks, "poll Yes 0", ["Yes", "Yes with conditions", "No"])).toEqual([1, 0, 0]);
+    expect(scores(tasks, "poll No opinion 0", ["No opinion", "No"])).toEqual([1, 0]);
+  });
+
+  it("takes two wordings of one label by different models for the same answer", () => {
+    const by = (servedModel: string, records: TrafficRecord[]) => records.map((r) => ({ ...r, servedModel }));
+    const { tasks, labels } = collectTasks([...by("a", labelled("priority", "High", 3)), ...by("b", labelled("priority", "High priority", 3)), ...by("b", labelled("priority", "Low priority", 3))]);
+    expect(scores(tasks, "priority High 0", ["High", "High priority", "Low priority"])).toEqual([1, 1, 0]);
+    // The same between the app's model and a reference that answers in its place.
+    const answered = [0, 1, 2].map((i) => ({ task: { id: `x${i}`, category: "priority", prompt: `p${i}`, expected: "High" }, reply: "High" }));
+    tellLabelsApart(answered, [...labels.filter((l) => l.by === "b"), ...answered.map(({ task }) => ({ ...task, by: "strong" }))]);
+    expect(answered.map((a) => (a.task as { grader?: unknown }).grader)).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("does not accept a longer label of the same kind for a shorter one", () => {
+    const { tasks } = collectTasks([...labelled("priority", "High", 3), ...labelled("priority", "Very high", 3), ...labelled("priority", "Low", 3), ...labelled("tide", "High", 3)]);
+    expect(scores(tasks, "priority High 0", ["High", "very high", "Low"])).toEqual([1, 0, 0]);
+    expect(scores(tasks, "priority Very high 0", ["very high", "High"])).toEqual([1, 0]);
+    expect(scores(tasks, "tide High 0", ["High", "Very high"])).toEqual([1, 1]);
+  });
+
+  it("still accepts a fuller answer when the texts are not labels that come back", () => {
+    const { tasks } = collectTasks([record("Capital of France?", "Paris"), record("Where is the Louvre?", "Paris"), record("Where was Sartre born?", "Paris"), record("Where is the Eiffel Tower?", "Paris, France")]);
+    expect(scores(tasks, "Capital of France?", ["Paris, France"])).toEqual([1]);
+  });
+
+  it("tells labels apart that only the log shows, for answers from somewhere else", () => {
+    const { labels } = collectTasks([record("mail 1", "not spam"), record("mail 2", "spam")], { limit: 1 });
+    expect(labels.map((l) => l.expected)).toEqual(["spam", "not spam"]);
+    const task = { id: "x", category: "facts", prompt: "mail 1", expected: "spam" };
+    tellLabelsApart([{ task, reply: "spam" }], labels);
+    expect(scores([task], "mail 1", ["spam", "not spam"])).toEqual([1, 0]);
+  });
+
   it("leaves out short texts that were made up, but not names that were looked up", () => {
     expect(reasons([record(`Generate a concise title for this chat:\n${"bla ".repeat(200)}`, "Quarterly Sales Report")])).toEqual({ "the prompt asks for something made up, such as a title": 1 });
     expect(collectTasks([record("Provide the name of the author of Emma.", "Jane Austen")]).tasks).toHaveLength(1);
@@ -301,6 +363,8 @@ describe("round trip through the tasks file and the graders", () => {
       expect(task.category).toBe(r.kind?.trim() || "unsorted");
       expect([r.reply, task.grader, grade(task, r.reply!).correct]).toEqual([r.reply, task.grader, true]);
       expect([r.reply, grade(task, "").correct, grade(task, "{}").correct]).toEqual([r.reply, false, false]);
+      // Fields of a JSON answer count one by one; everything else is right or wrong.
+      if (task.grader.kind !== "json") expect([r.reply, grade(task, "").score, grade(task, "{}").score]).toEqual([r.reply, 0, 0]);
     }
     return tasks.length;
   }

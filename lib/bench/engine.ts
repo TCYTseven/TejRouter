@@ -183,8 +183,8 @@ export function retryAfterMs(headers: Record<string, string>, now = Date.now()):
   for (const k of ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens", "x-ratelimit-reset", "ratelimit-reset"]) {
     if (!h[k]) continue;
     const v = h[k].trim();
-    // Epoch seconds (large numbers) vs. delta seconds/durations.
-    if (/^\d{10}$/.test(v)) return Math.max(0, Number(v) * 1000 - now);
+    // Epoch seconds or milliseconds (large numbers) vs. delta seconds/durations.
+    if (/^(\d{10}|\d{13})$/.test(v)) return Math.max(0, Number(v) * (v.length === 10 ? 1000 : 1) - now);
     const d = parseDurationMs(v);
     if (d != null) return d;
   }

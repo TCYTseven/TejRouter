@@ -1,4 +1,4 @@
-import { callChatWith, type RouterTarget } from "@/lib/providers/openai";
+import { callChatWith, MIN_RESPONSES_OUTPUT_TOKENS, type RouterTarget } from "@/lib/providers/openai";
 import type { ChatMessage, ChatRequest, ChatResult, ProviderSpec } from "@/lib/types";
 import { DONE, sseData } from "./sse";
 
@@ -23,6 +23,24 @@ function textContent(content: unknown): string | null {
   if (!Array.isArray(content)) return null;
   const parts = content.map((p) => (p?.type === "text" && typeof p.text === "string" ? (p.text as string) : null));
   return parts.includes(null) ? null : parts.join("\n");
+}
+
+/** Every piece of text in a conversation: what was said, and what tools were called with. Images, audio and files are not text. */
+export function messageTexts(messages: unknown[]): string[] {
+  const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  return (messages as any[])
+    .flatMap((m) => [m?.content, ...list(m?.content).map((p) => p?.text), ...list(m?.tool_calls).map((t) => t?.function?.arguments)])
+    .filter((t): t is string => typeof t === "string");
+}
+
+/** Fields of a message that hold a word of the protocol or a file's bytes. */
+const NOT_WRITTEN = new Set(["role", "type", "detail", "format", "data"]);
+
+/** Everything in the messages that someone may have written: texts, links, file names and what tools were called with. */
+export function stringsIn(value: unknown): string[] {
+  if (typeof value === "string") return value.startsWith("data:") ? [] : [value];
+  if (!value || typeof value !== "object") return [];
+  return Object.entries(value).flatMap(([key, v]) => (NOT_WRITTEN.has(key) ? [] : stringsIn(v)));
 }
 
 const ROLES: Record<string, ChatMessage["role"]> = { system: "system", developer: "system", user: "user", assistant: "assistant" };
@@ -97,9 +115,6 @@ function usageOf(r: ChatResult) {
   };
 }
 
-/** callChatWith limits the whole call; the gateway limits the wait for each part, so its limit is put out of reach. */
-const NO_LIMIT = 2 ** 31 - 1;
-
 /**
  * Calls a text-only target and answers as a Chat Completions endpoint would: a JSON body, or a
  * stream of chunks when the request asks for one. Rejects when the call fails without a status.
@@ -107,7 +122,9 @@ const NO_LIMIT = 2 ** 31 - 1;
 export async function callAsChat(target: RouterTarget, model: string, body: ChatBody, signal: AbortSignal): Promise<Response> {
   const plain = plainMessages(body.messages as unknown[]);
   if ("problem" in plain) throw new Error(`cannot handle ${plain.problem}`);
-  const maxTokens = (body.max_completion_tokens ?? body.max_tokens) as number | null | undefined;
+  const limitKey = body.max_completion_tokens != null ? "max_completion_tokens" : "max_tokens";
+  const maxTokens = body[limitKey] as number | null | undefined;
+  const raised = target.spec.api === "responses" && maxTokens != null && maxTokens < MIN_RESPONSES_OUTPUT_TOKENS;
   const request: ChatRequest = {
     providerId: target.spec.id,
     model,
@@ -138,13 +155,14 @@ export async function callAsChat(target: RouterTarget, model: string, body: Chat
 
   const id = `chatcmpl-${Math.random().toString(36).slice(2, 12)}`;
   const created = Math.floor(Date.now() / 1000);
-  const call = (onDelta?: (text: string) => void) => callChatWith({ ...target, fetch: watched }, request, { signal, timeoutMs: NO_LIMIT, onDelta });
+  // No time limit here: the gateway limits the wait for each part itself.
+  const call = (onDelta?: (text: string) => void) => callChatWith({ ...target, fetch: watched }, request, { signal, timeoutMs: null, onDelta });
 
   const respond = (payload: BodyInit, type: string) => {
     const out = new Headers({ "content-type": type });
     const requestId = headers.get("x-request-id");
     if (requestId) out.set("x-request-id", requestId);
-    const ignored = [...LABELS.filter((k) => !isEmpty(body[k])), ...(calls > 1 ? ["temperature"] : [])];
+    const ignored = [...LABELS.filter((k) => !isEmpty(body[k])), ...(calls > 1 ? ["temperature"] : []), ...(raised ? [limitKey] : [])];
     if (ignored.length) out.set("x-tejrouter-ignored", ignored.join(", "));
     return new Response(payload, { headers: out });
   };
@@ -210,7 +228,8 @@ export function streamOf(completion: any): Response {
     const delta = { role: "assistant", ...c.message };
     // Streamed tool calls carry their position, which whole ones do not.
     if (Array.isArray(delta.tool_calls)) delta.tool_calls = delta.tool_calls.map((t: object, i: number) => ({ index: i, ...t }));
-    parts.push(chunk([{ index, delta, finish_reason: null }]), chunk([{ index, delta: {}, finish_reason: c.finish_reason ?? "stop" }]));
+    const logprobs = c.logprobs ? { logprobs: c.logprobs } : {};
+    parts.push(chunk([{ index, delta, ...logprobs, finish_reason: null }]), chunk([{ index, delta: {}, finish_reason: c.finish_reason ?? "stop" }]));
   }
   if (usage) parts.push(chunk([], { usage }));
   const stream = new ReadableStream<Uint8Array>({

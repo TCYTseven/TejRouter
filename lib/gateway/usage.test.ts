@@ -100,6 +100,15 @@ describe("summarizeUsage", () => {
     expect(u.byTarget[2]).toMatchObject({ cost: { knownUsd: null, unknownRequests: 0 }, medianLatencyMs: null });
   });
 
+  it("does not charge a target with the time of the ones that failed before it", () => {
+    const slow = { ...failure(SONNET, null), latencyMs: 120_000 };
+    const u = summarizeUsage([record({ latencyMs: 120_400, failed: [slow] }), record({ latencyMs: 120_700, failed: [slow, { ...failure("ramp"), latencyMs: 200 }] }), record({ kind: "sql", target: SONNET, latencyMs: 900 })]);
+    expect(u.byTarget.map((t) => [t.target, t.medianLatencyMs])).toEqual([[MINI, 450], [SONNET, 900], ["ramp", null]]);
+    // The caller did wait for all of it.
+    expect(u.byKind.map((k) => [k.kind, k.medianLatencyMs])).toEqual([["code", 120_550], ["sql", 900]]);
+    expect(u.medianLatencyMs).toBe(120_400);
+  });
+
   it("counts requests without token counts instead of treating them as zero tokens", () => {
     const u = summarizeUsage([record(), record({ promptTokens: null, completionTokens: null })]);
     expect(u).toMatchObject({ promptTokens: 100, completionTokens: 10, tokensUnknown: 1 });

@@ -7,7 +7,7 @@ import { formatTarget, parseTarget } from "@/lib/routes/targets";
 import { promptText } from "@/lib/routes/text";
 import type { RoutesFile } from "@/lib/routes/types";
 import type { Usage } from "@/lib/types";
-import { callAsChat, cannotHonour, isTextOnly, networkError, plainMessages, streamOf, type ChatBody } from "./adapt";
+import { callAsChat, cannotHonour, isTextOnly, messageTexts, networkError, plainMessages, streamOf, stringsIn, type ChatBody } from "./adapt";
 import { DONE, readEvents, sseData, type EventReader, type SseEvent } from "./sse";
 import type { FailedAttempt, RouteReason, TrafficRecord } from "./types";
 
@@ -40,6 +40,7 @@ export interface GatewayStatus {
   /** Chat requests taken so far, and how many of them were answered in full. */
   requests: number;
   answered: number;
+  /** What the replies cost, with a guess for those that ended before their cost was known. */
   spentUsd: number;
   maxSpendUsd: number | null;
   /** Targets that are tried last for now, because they failed. */
@@ -60,7 +61,10 @@ const FAILURES_BEFORE_REST = 3;
 const FAILURE_REST_MS = 30_000;
 /** How long the end of a finished stream may take before its connection is given up. */
 const DRAIN_MS = 1_000;
+/** For guessing at the tokens of a reply that ended before the router counted them. */
+const CHARS_PER_TOKEN = 4;
 
+const STOPPED = "The router stopped in the middle of its reply";
 const SUPPORTED = "TejRouter serves POST /v1/chat/completions and GET /v1/models.";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -89,25 +93,136 @@ function sameText(a: string, b: string): boolean {
 const clip = (text: string, max = 300) => (text.length > max ? `${text.slice(0, max)}...` : text);
 const duration = (ms: number) => (ms < 1000 ? `${ms} ms` : `${ms / 1000} s`);
 
+/** Hides a router's key in what it says: some proxies repeat the request, headers and all, in their errors. */
+type Mask = (text: string) => string;
+
+/** A shorter key is a placeholder, for a router that needs none, and would turn up inside ordinary words. */
+const MIN_KEY_CHARS = 8;
+
+function maskOf(target: RouterTarget | null): Mask {
+  const key = target?.apiKey;
+  if (!key || key.length < MIN_KEY_CHARS) return (text) => text;
+  const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  // JSON has several ways to write a character: some routers send "/" as "\/", others "+" as "\u002B".
+  const written = key.split("").map((c) => {
+    const ways = [c, JSON.stringify(c).slice(1, -1), `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`, ...(c === "/" ? ["\\/"] : [])];
+    return `(?:${[...new Set(ways)].map(literal).join("|")})`;
+  });
+  const pattern = new RegExp(written.join(""), "gi");
+  return (text) => text.replace(pattern, "***");
+}
+
+/** Something that went wrong with a call. */
+interface Problem {
+  status: number | null;
+  /** For the caller. */
+  error: string;
+  /** The error without the router's own words, when it has some: they may quote the prompt. */
+  brief?: string;
+  /** How long the target asks to be left alone, at most a minute. */
+  restMs?: number;
+}
+
+/** A router's 400 or 422, to hand on to the caller. */
+interface Refusal {
+  status: number;
+  text: string;
+  isJson: boolean;
+  headers: Headers;
+}
+
+const isBadRequest = (status: number | null): status is 400 | 422 => status === 400 || status === 422;
+
+/** Says that a model does not exist (any more), or that the prompt is longer than it can take. */
+const ABOUT_TARGET =
+  /not a valid model|(invalid|unknown|unsupported|no such)[ _]model|model[ _]not[ _](found|available|supported)|model\b.{0,100}\b(not exist|not found|not available|not supported|decommissioned|deprecated|retired|removed)|context[ _](length|window|size)|(prompt|input) is too long|maximum prompt length|input token count/i;
+
+/**
+ * Whether an error, or the body it came in, is about the model the routes chose. Only what the router says
+ * itself counts: the rest of a body may repeat the prompt, and that can be about models too.
+ */
+function aboutTarget(e: any): boolean {
+  if (typeof e === "string") {
+    try {
+      const inside = JSON.parse(e);
+      if (typeof inside === "object") return aboutTarget(inside);
+    } catch {
+      // Not JSON: the text itself is the message.
+    }
+    return ABOUT_TARGET.test(e);
+  }
+  if (!e || typeof e !== "object") return false;
+  if (e.param === "model") return true;
+  const own = [e.code, e.type, e.message].filter((v) => typeof v === "string").join(" ");
+  return ABOUT_TARGET.test(own) || [e.error, e.detail, e.metadata?.raw].some(aboutTarget);
+}
+
+/** Adds the kind of error to a brief, which routers give as a code or type such as "invalid_request_error". */
+function briefly(what: string, e: any): string {
+  const kind = [e?.code, e?.type].find((v) => typeof v === "string" && /^[a-z][\w.-]{0,59}$/i.test(v));
+  return kind ? `${what} ${kind}` : what;
+}
+
 /** The error a router reported inside a 200 reply or a stream, or null. */
-function errorIn(reply: any): { message: string; status: number | null } | null {
+function errorIn(reply: any, mask: Mask): Problem | null {
   const e = reply?.error ?? reply?.choices?.[0]?.error;
   if (!e) return null;
   const code = Number(e.code ?? e.status);
-  const limited = /rate.?limit/i.test(`${e.code} ${e.type}`);
-  return { message: clip(asText(e.message ?? e) ?? "unknown error"), status: code >= 400 && code <= 599 ? code : limited ? 429 : null };
+  const said = asText(e.message ?? e, Infinity) ?? "unknown error";
+  const status = code >= 400 && code <= 599 ? code : /rate.?limit/i.test(`${e.code} ${e.type}`) ? 429 : aboutTarget(e) ? 400 : null;
+  return { status, error: clip(mask(said)), brief: briefly(status ? `error ${status}` : "error", e) };
 }
 
 /** What a failed HTTP reply says, without the markup of an error page. */
-function httpError(status: number, text: string): string {
+function httpError(status: number, text: string): Problem {
   let said = text.trim().startsWith("<") ? "" : text.trim();
+  let body: any = null;
   try {
-    const body = JSON.parse(text);
-    said = asText(body?.error?.message ?? body?.error ?? body?.message ?? body?.detail) ?? said;
+    body = JSON.parse(text);
+    said = asText(body?.error?.message ?? body?.error ?? body?.message ?? body?.detail, Infinity) ?? JSON.stringify(body);
   } catch {
     // Not JSON: the text itself is the message.
   }
-  return `HTTP ${status}${said ? `: ${clip(said)}` : ""}`;
+  return { status, error: `HTTP ${status}${said ? `: ${clip(said)}` : ""}`, brief: briefly(`HTTP ${status}`, body?.error ?? body) };
+}
+
+/** An error that shares this many letters and digits in a row with the prompt is quoting it. */
+const QUOTE_LENGTH = 12;
+/** Looking through a longer prompt would hold up every other request. */
+const MAX_SEARCHED_CHARS = 250_000;
+
+/** The words of a text, the same whether or not it was put in JSON on the way. */
+function wordsOf(text: string): string[] {
+  const plain = text.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))).replace(/\\[nrt]/g, " ");
+  return plain.match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+/** Tells whether an error may repeat part of the messages, whatever happened to line breaks, quotes and spaces on the way. */
+function quoteFinder(messages: unknown[]): (error: string) => boolean {
+  /** Prepared at the first error, as most requests have none. Null when the prompt is too long. */
+  let prompt: { long: string[]; short: RegExp[] } | null | undefined;
+  const prepare = () => {
+    const texts = stringsIn(messages);
+    if (texts.reduce((n, t) => n + t.length, 0) > MAX_SEARCHED_CHARS) return null;
+    const parts = texts.map(wordsOf).map((words) => ({ words, length: words.join("").length }));
+    return {
+      long: parts.filter((p) => p.length >= QUOTE_LENGTH).map((p) => p.words.join("")),
+      // A short text has to be there as a whole and on its own. One of a few letters would be found in any error.
+      short: parts.filter((p) => p.length < QUOTE_LENGTH && p.length > 3).map((p) => new RegExp(`(?<![a-z0-9])${p.words.join(" ")}(?![a-z0-9])`, "i")),
+    };
+  };
+  return (error) => {
+    if (prompt === undefined) prompt = prepare();
+    if (!prompt) return true;
+    const words = wordsOf(error);
+    const [spaced, said] = [words.join(" "), words.join("")];
+    if (prompt.short.some((text) => text.test(spaced))) return true;
+    for (let i = 0; i + QUOTE_LENGTH <= said.length; i++) {
+      const piece = said.slice(i, i + QUOTE_LENGTH);
+      if (prompt.long.some((text) => text.includes(piece))) return true;
+    }
+    return false;
+  };
 }
 
 /** What a reply says about itself, gathered from one JSON body or from the chunks of a stream. */
@@ -119,8 +234,17 @@ class Meter {
   text = "";
   /** The reply holds something besides text, such as a tool call. */
   mixed = false;
+  /** Length of all that was written, in every choice. */
+  chars = 0;
+  /** The choices (`n`) seen so far, and whether each has ended. */
+  private readonly choices = new Map<number, boolean>();
 
   constructor(private readonly keepText: boolean) {}
+
+  /** Every choice that was started has ended. */
+  get complete(): boolean {
+    return this.choices.size > 0 && [...this.choices.values()].every(Boolean);
+  }
 
   read(reply: any): void {
     this.model = asText(reply.model) ?? this.model;
@@ -130,13 +254,21 @@ class Meter {
       this.usage = { promptTokens: count(u.prompt_tokens), completionTokens: count(u.completion_tokens), totalTokens: count(u.total_tokens) };
       this.cost = count(u.cost) ?? count(u.total_cost) ?? this.cost;
     }
-    const choice = reply.choices?.[0];
-    if (!choice || choice.index > 0) return;
-    this.finish = asText(choice.finish_reason) ?? this.finish;
-    const said = choice.delta ?? choice.message;
-    if (!this.keepText || !said) return;
-    if (typeof said.content === "string") this.text += said.content;
-    if (said.tool_calls?.length || said.function_call || said.audio) this.mixed = true;
+    if (Array.isArray(reply.choices)) reply.choices.forEach((c: any, i: number) => c && this.readChoice(c, c.index ?? i));
+  }
+
+  private readChoice(choice: any, index: number): void {
+    const finish = asText(choice.finish_reason);
+    this.choices.set(index, finish != null || this.choices.get(index) === true);
+    const said = choice.delta ?? choice.message ?? {};
+    const calls = Array.isArray(said.tool_calls) ? said.tool_calls : [];
+    for (const t of [said.content, said.refusal, said.reasoning ?? said.reasoning_content, ...calls.map((c: any) => c?.function?.arguments)]) {
+      if (typeof t === "string") this.chars += t.length;
+    }
+    if (index !== 0) return;
+    this.finish = finish ?? this.finish;
+    if (this.keepText && typeof said.content === "string") this.text += said.content;
+    if (calls.length || said.function_call || said.audio) this.mixed = true;
   }
 }
 
@@ -144,7 +276,7 @@ class Meter {
 function hasOutput(chunk: any): boolean {
   if (!Array.isArray(chunk?.choices)) return false;
   return chunk.choices.some((c: any) => {
-    if (c?.finish_reason != null) return true;
+    if (c?.finish_reason) return true;
     const said = c?.delta ?? c?.message ?? {};
     return Object.keys(said).some((k) => k !== "role" && said[k] != null && said[k] !== "" && said[k].length !== 0);
   });
@@ -185,20 +317,41 @@ class UpstreamCall {
   }
 }
 
+/** Another target may answer. `skipped` ones were never called: they are not set up, or cannot take this request. */
+type Failed = Problem & { type: "failed"; skipped?: "setup" | "request"; refusal?: Refusal };
+/** The router says the request itself is wrong, so another target would not help. */
+type Refused = Problem & { type: "refused"; refusal: Refusal };
+
 type Outcome =
-  /** `skipped` targets were never called: they are not set up, or cannot take this request. */
-  | { type: "failed"; status: number | null; error: string; restMs?: number; skipped?: "setup" | "request" }
-  /** The router says the request itself is wrong, so another target would not help. */
-  | { type: "refused"; status: number; text: string; error: string; headers: Headers }
+  | Failed
+  | Refused
   | { type: "whole"; text: string; meter: Meter; headers: Headers }
   | { type: "stream"; held: SseEvent[]; events: EventReader; meter: Meter; headers: Headers };
+
+/**
+ * What an error means for the request. A 400 or 422 says that the request is wrong, and goes back to the
+ * caller. But the routes chose the model, not the caller: when the error is about the model or the length
+ * of its context, the next target may well answer.
+ */
+function judge(problem: Problem, sent: Omit<Refusal, "status">, pinned: boolean): Failed | Refused {
+  const { status } = problem;
+  if (!isBadRequest(status)) return { type: "failed", ...problem };
+  const refusal = { status, ...sent };
+  return !pinned && aboutTarget(sent.text) ? { type: "failed", ...problem, refusal } : { type: "refused", ...problem, refusal };
+}
+
+/** The same for an error inside a reply that did not fail as such. */
+function judgeReply(reply: any, headers: Headers, mask: Mask, pinned: boolean): Failed | Refused | null {
+  const problem = errorIn(reply, mask);
+  return problem && judge(problem, { text: mask(JSON.stringify({ error: reply.error ?? reply.choices[0].error })), isJson: true, headers }, pinned);
+}
 
 export function createGateway(opts: GatewayOptions): Gateway {
   const { routes } = opts;
   const now = opts.now ?? Date.now;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const kinds = [...new Set([...Object.keys(routes.routes), ...Object.keys(routes.classifier?.kinds ?? {})])];
-  const health = new Map<string, { failures: number; restUntil: number }>();
+  const health = new Map<string, { failures: number; restUntil: number; restedAt: number }>();
   let requests = 0;
   let answered = 0;
   let spentUsd = 0;
@@ -209,14 +362,25 @@ export function createGateway(opts: GatewayOptions): Gateway {
     return { requests, answered, spentUsd, maxSpendUsd: opts.maxSpendUsd ?? null, coolingDown };
   }
 
-  function noteFailure(name: string, failure: { status: number | null; restMs?: number }): void {
-    const h = health.get(name) ?? { failures: 0, restUntil: 0 };
-    if (failure.status === 429) {
-      h.restUntil = now() + Math.min(failure.restMs ?? RATE_LIMIT_REST_MS, MAX_REST_MS);
-    } else if (++h.failures >= FAILURES_BEFORE_REST) {
-      h.restUntil = now() + FAILURE_REST_MS;
-    }
+  function noteFailure(name: string, failure: Problem): void {
+    // The target works: it is this request that it cannot take.
+    if (isBadRequest(failure.status)) return;
+    const h = health.get(name) ?? { failures: 0, restUntil: 0, restedAt: 0 };
+    const rest = (ms: number) => {
+      h.restUntil = Math.max(h.restUntil, now() + ms);
+      h.restedAt = now();
+    };
+    if (failure.status === 429) rest(failure.restMs ?? RATE_LIMIT_REST_MS);
+    else if (++h.failures >= FAILURES_BEFORE_REST) rest(FAILURE_REST_MS);
     health.set(name, h);
+  }
+
+  function noteSuccess(name: string, triedAt: number): void {
+    const h = health.get(name);
+    if (!h) return;
+    // A reply that was under way when the target was sent to rest does not say that it is back.
+    if (triedAt < h.restedAt) h.failures = 0;
+    else health.delete(name);
   }
 
   /** The targets to try, resting ones last. */
@@ -250,13 +414,13 @@ export function createGateway(opts: GatewayOptions): Gateway {
   }
 
   /** The first part of a target's reply: enough to know that it answers. */
-  async function firstReply(res: Response, wantsStream: boolean, call: UpstreamCall): Promise<Outcome> {
+  async function firstReply(res: Response, wantsStream: boolean, call: UpstreamCall, mask: Mask, pinned: boolean): Promise<Outcome> {
     const headers = res.headers;
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      const error = httpError(res.status, text);
-      if (res.status === 400 || res.status === 422) return { type: "refused", status: res.status, text, error, headers };
-      return { type: "failed", status: res.status, error, restMs: retryAfterMs(Object.fromEntries(headers), now()) ?? undefined };
+      const text = mask(await res.text().catch(() => ""));
+      const wait = retryAfterMs(Object.fromEntries(headers), now());
+      const problem = { ...httpError(res.status, text), restMs: Math.min(wait ?? RATE_LIMIT_REST_MS, MAX_REST_MS) };
+      return judge(problem, { text, isJson: Boolean(headers.get("content-type")?.includes("json")), headers }, pinned);
     }
 
     const meter = new Meter(Boolean(opts.record));
@@ -268,8 +432,8 @@ export function createGateway(opts: GatewayOptions): Gateway {
       } catch {
         return { type: "failed", status: res.status, error: "the reply is not JSON" };
       }
-      const problem = errorIn(reply);
-      if (problem) return { type: "failed", status: problem.status, error: problem.message };
+      const problem = judgeReply(reply, headers, mask, pinned);
+      if (problem) return problem;
       if (!Array.isArray(reply?.choices) || !reply.choices.length) return { type: "failed", status: res.status, error: "the reply has no choices" };
       if (!wantsStream) {
         meter.read(reply);
@@ -285,8 +449,8 @@ export function createGateway(opts: GatewayOptions): Gateway {
     for (;;) {
       const event = await events.next();
       if (!event || event.data === DONE) return { type: "failed", status: res.status, error: "the stream ended without an answer" };
-      const problem = errorIn(event.json);
-      if (problem) return { type: "failed", status: problem.status, error: problem.message };
+      const problem = judgeReply(event.json, headers, mask, pinned);
+      if (problem) return problem;
       held.push(event);
       if (event.json) meter.read(event.json);
       if (hasOutput(event.json)) return { type: "stream", held, events, meter, headers };
@@ -348,7 +512,7 @@ export function createGateway(opts: GatewayOptions): Gateway {
       signal.removeEventListener("abort", hangUp);
       Object.assign(record, last, { latencyMs: now() - startedAt });
       if (record.ok) answered++;
-      spentUsd += record.costUsd ?? 0;
+      spentUsd += record.costUsd ?? guessUsd();
       try {
         // An async callback is allowed where one returning nothing is expected.
         const logged: unknown = opts.onRecord?.(record);
@@ -359,12 +523,14 @@ export function createGateway(opts: GatewayOptions): Gateway {
     };
     /** `bill` is what the reply cost so far, once there is one. */
     let bill = (): Partial<TrafficRecord> => ({ status: 499 });
+    /** About what it cost, for the spend limit: a reply that ends early was still paid for. */
+    let guessUsd = () => 0;
     const hangUp = () => {
       finish({ ...bill(), ok: false, cancelled: true });
       call?.abort();
     };
-    const refuse = (code: number, message: string, type: string, name: string, headers: HeadersInit = {}) => {
-      finish({ status: code, error: message });
+    const refuse = (code: number, message: string, type: string, name: string, headers: HeadersInit = {}, logged = message) => {
+      finish({ status: code, error: logged });
       return errorResponse(code, message, type, name, { ...routeHeaders(record), ...headers });
     };
 
@@ -379,7 +545,8 @@ export function createGateway(opts: GatewayOptions): Gateway {
       try {
         body = await req.json();
       } catch (e) {
-        return refuse(400, `The request body is not valid JSON: ${(e as Error).message}`, "invalid_request_error", "invalid_json");
+        // The parser's message quotes the body.
+        return refuse(400, `The request body is not valid JSON: ${(e as Error).message}`, "invalid_request_error", "invalid_json", {}, "The request body is not valid JSON.");
       }
       if (over) return unread();
       if (!body || typeof body !== "object" || Array.isArray(body)) return refuse(400, "The request body must be a JSON object.", "invalid_request_error", "invalid_body");
@@ -403,37 +570,58 @@ export function createGateway(opts: GatewayOptions): Gateway {
         return refuse(402, `The spend limit of $${opts.maxSpendUsd} is reached. Restart the server or raise --max-spend to go on.`, "insufficient_quota", "spend_limit");
       }
 
-      const failures: Extract<Outcome, { type: "failed" }>[] = [];
+      const quotes = quoteFinder(messages);
+      /** An error as the log may have it: with the prompt in it only when prompts are recorded. */
+      const forLog = ({ error, brief }: Problem) => (opts.record || !brief || !quotes(error) ? error : `${brief} (message left out: it may repeat part of the prompt)`);
+      const headersFor = (from: Headers) => {
+        const headers = new Headers(routeHeaders(record));
+        for (const h of ["x-request-id", "x-tejrouter-ignored"]) {
+          const value = from.get(h);
+          if (value) headers.set(h, value);
+        }
+        return headers;
+      };
+      /** Passes on a router's refusal as it came. */
+      const handOn = (refusal: Refusal, problem: Problem) => {
+        finish({ status: refusal.status, error: forLog(problem) });
+        const headers = headersFor(refusal.headers);
+        headers.set("content-type", refusal.isJson ? "application/json" : "text/plain; charset=utf-8");
+        return new Response(refusal.text, { status: refusal.status, headers });
+      };
+
+      const failures: Failed[] = [];
       for (const name of choice.targets) {
         const triedAt = now();
         call = new UpstreamCall();
-        const { outcome, ...called } = await attempt(name, body, call);
+        const { outcome, ...called } = await attempt(name, body, call, choice.reason === "pinned");
         if (over) return unread();
 
         if (outcome.type === "failed") {
           call.abort();
           failures.push(outcome);
-          record.failed.push({ target: name, status: outcome.status, error: outcome.error, latencyMs: now() - triedAt });
+          record.failed.push({ target: name, status: outcome.status, error: forLog(outcome), latencyMs: now() - triedAt });
           if (!outcome.skipped) noteFailure(name, outcome);
           continue;
         }
 
         record.target = name;
-        const headers = new Headers(routeHeaders(record));
-        for (const h of ["x-request-id", "x-tejrouter-ignored"]) {
-          const value = outcome.headers.get(h);
-          if (value) headers.set(h, value);
-        }
         if (outcome.type === "refused") {
-          finish({ status: outcome.status, error: outcome.error });
-          const isJson = outcome.headers.get("content-type")?.includes("json");
-          headers.set("content-type", isJson ? "application/json" : "text/plain; charset=utf-8");
-          return new Response(outcome.text, { status: outcome.status, headers });
+          // It may have come in a stream that the router keeps open.
+          call.abort();
+          return handOn(outcome.refusal, outcome);
         }
 
+        const headers = headersFor(outcome.headers);
         const { meter } = outcome;
+        const servedModel = () => routedModel(meter.model, called.model, called.target!.spec, Object.fromEntries(outcome.headers));
+        guessUsd = () => {
+          const { promptTokens, completionTokens } = meter.usage;
+          const asked = messageTexts(messages).reduce((n, t) => n + t.length, 0) + (body.tools ? JSON.stringify(body.tools).length : 0);
+          const usage = { promptTokens: promptTokens ?? asked / CHARS_PER_TOKEN, completionTokens: completionTokens ?? meter.chars / CHARS_PER_TOKEN, totalTokens: null };
+          return estimateCostUsd(servedModel() ?? called.model, usage) ?? 0;
+        };
         bill = () => {
-          const served = routedModel(meter.model, called.model, called.target!.spec, Object.fromEntries(outcome.headers));
+          const served = servedModel();
           const estimated = estimateCostUsd(served ?? called.model, meter.usage);
           return {
             status: 200,
@@ -447,7 +635,7 @@ export function createGateway(opts: GatewayOptions): Gateway {
         // A reply cut short by its length limit is not one to learn an answer from.
         const reply = () => (record.messages && meter.text && !meter.mixed && (meter.finish ?? "stop") === "stop" ? { reply: meter.text } : {});
         const done = () => {
-          health.delete(name);
+          noteSuccess(name, triedAt);
           finish({ ...bill(), ...reply(), ok: true });
         };
 
@@ -465,22 +653,24 @@ export function createGateway(opts: GatewayOptions): Gateway {
           wantsUsage,
           isOver: () => over,
           done,
-          broke: (error) => {
-            finish({ ...bill(), ok: false, error });
-            noteFailure(name, { status: null });
+          broke: (problem) => {
+            finish({ ...bill(), ok: false, error: forLog(problem) });
+            noteFailure(name, problem);
           },
           hangUp,
+          mask: maskOf(called.target),
         });
         return new Response(stream, { headers });
       }
-      return nobodyAnswered(record.failed, failures, refuse);
+      const refused = failures.find((f) => f.refusal);
+      return refused ? handOn(refused.refusal!, refused) : nobodyAnswered(record.failed, failures, refuse);
     } catch (e) {
       return refuse(500, `TejRouter failed: ${e instanceof Error ? e.message : String(e)}`, "internal_error", "internal_error");
     }
   }
 
   /** Calls one target and waits until it is known whether it answers. */
-  async function attempt(name: string, body: ChatBody, call: UpstreamCall): Promise<{ outcome: Outcome; model: string; target: RouterTarget | null }> {
+  async function attempt(name: string, body: ChatBody, call: UpstreamCall, pinned: boolean): Promise<{ outcome: Outcome; model: string; target: RouterTarget | null }> {
     let target: RouterTarget | null = null;
     let model = "";
     const skip = (error: string, skipped: "setup" | "request") => ({ outcome: { type: "failed" as const, status: null, error, skipped }, model, target });
@@ -495,13 +685,13 @@ export function createGateway(opts: GatewayOptions): Gateway {
       const unmet = isTextOnly(spec) ? cannotHonour(body, spec) : null;
       if (unmet) return skip(`cannot handle ${unmet}`, "request");
 
-      const work = send(target, model, body, call).then((res) => firstReply(res, body.stream === true, call));
-      const outcome = await call.within(work, timeoutMs);
-      // Some proxies repeat the request in their errors; the key must not reach the log.
-      if ("error" in outcome && apiKey) outcome.error = outcome.error.replaceAll(apiKey, "***");
-      return { outcome, model, target };
+      const mask = maskOf(target);
+      const work = send(target, model, body, call).then((res) => firstReply(res, body.stream === true, call, mask, pinned));
+      return { outcome: await call.within(work, timeoutMs), model, target };
     } catch (e) {
-      return { outcome: { type: "failed", status: null, error: clip(e instanceof Error ? e.message : String(e)) }, model, target };
+      // It may hold a router's own words, see callAsChat.
+      const error = { message: e instanceof Error ? e.message : String(e) };
+      return { outcome: judgeReply({ error }, new Headers(), maskOf(target), pinned)!, model, target };
     }
   }
 
@@ -509,7 +699,7 @@ export function createGateway(opts: GatewayOptions): Gateway {
   function relay(
     { held, events, meter }: Extract<Outcome, { type: "stream" }>,
     call: UpstreamCall,
-    on: { wantsUsage: boolean; isOver: () => boolean; done: () => void; broke: (error: string) => void; hangUp: () => void },
+    on: { wantsUsage: boolean; isOver: () => boolean; done: () => void; broke: (problem: Problem) => void; hangUp: () => void; mask: Mask },
   ): ReadableStream<Uint8Array> {
     return new ReadableStream<Uint8Array>({
       start(controller) {
@@ -523,8 +713,8 @@ export function createGateway(opts: GatewayOptions): Gateway {
           // The connection can be used again once its reply is read to the end, which is moments away.
           call.within(events.drain(), DRAIN_MS).catch(() => call.abort());
         };
-        const fail = (message: string, last = sseData({ error: { message, type: "upstream_error", code: "stream_interrupted" } })) => {
-          on.broke(message);
+        const fail = (problem: Problem, last = sseData({ error: { message: problem.error, type: "upstream_error", code: "stream_interrupted" } })) => {
+          on.broke(problem);
           controller.enqueue(last);
           controller.close();
           call.abort();
@@ -535,17 +725,17 @@ export function createGateway(opts: GatewayOptions): Gateway {
             event = await call.within(events.next(), timeoutMs);
           } catch (e) {
             if (on.isOver()) return controller.error(call.signal.reason);
-            if (meter.finish) return complete(sseData(DONE));
-            return fail(`The router stopped in the middle of its reply: ${networkError(e)}`);
+            if (meter.complete) return complete(sseData(DONE));
+            return fail({ status: null, error: `${STOPPED}: ${clip(on.mask(networkError(e)))}`, brief: STOPPED });
           }
           if (on.isOver()) return controller.error(call.signal.reason);
           if (!event) {
-            // Some routers leave out the final [DONE]. Without a finish_reason either, the reply was cut off.
-            return meter.finish ? complete(sseData(DONE)) : fail("The router stopped in the middle of its reply: the stream ended early");
+            // Some routers leave out the final [DONE]. With a finish_reason missing too, the reply was cut off.
+            return meter.complete ? complete(sseData(DONE)) : fail({ status: null, error: `${STOPPED}: the stream ended early` });
           }
           if (event.data === DONE) return complete(event.raw);
-          const problem = errorIn(event.json);
-          if (problem) return fail(problem.message, (event.json as any).error ? event.raw : undefined);
+          const problem = errorIn(event.json, on.mask);
+          if (problem) return fail(problem, (event.json as any).error && on.mask(event.data!) === event.data ? event.raw : undefined);
           if (event.json) meter.read(event.json);
           if (isUsageOnly(event.json) && !on.wantsUsage) continue;
           return controller.enqueue(event.raw);
@@ -599,16 +789,18 @@ function routeHeaders(r: TrafficRecord): Record<string, string> {
 /** The reply when no target answered: which were tried, and why each did not. */
 function nobodyAnswered(
   failed: FailedAttempt[],
-  failures: { status: number | null; restMs?: number; skipped?: "setup" | "request" }[],
-  refuse: (status: number, message: string, type: string, code: string, headers?: HeadersInit) => Response,
+  failures: Failed[],
+  refuse: (status: number, message: string, type: string, code: string, headers: HeadersInit, logged: string) => Response,
 ): Response {
-  const message = `No target answered. ${failed.map((f) => `${f.target}: ${f.error.replace(/\.$/, "")}`).join("; ")}.`;
+  const listing = (errors: { error: string }[]) => `No router or model answered. ${failed.map((f, i) => `${f.target}: ${errors[i].error.replace(/\.$/, "")}`).join("; ")}.`;
+  const message = listing(failures);
+  const logged = listing(failed);
   // Asking again cannot help when no target can take what this request asks for.
-  if (failures.every((f) => f.skipped === "request")) return refuse(400, message, "invalid_request_error", "unsupported_parameters");
+  if (failures.every((f) => f.skipped === "request")) return refuse(400, message, "invalid_request_error", "unsupported_parameters", {}, logged);
   const tried = failures.filter((f) => !f.skipped);
   if (tried.length && tried.every((f) => f.status === 429)) {
     const waitMs = Math.min(...tried.map((f) => f.restMs ?? RATE_LIMIT_REST_MS));
-    return refuse(429, message, "rate_limit_error", "rate_limit_exceeded", { "retry-after": String(Math.ceil(waitMs / 1000)) });
+    return refuse(429, message, "rate_limit_error", "rate_limit_exceeded", { "retry-after": String(Math.ceil(waitMs / 1000)) }, logged);
   }
-  return refuse(502, message, "upstream_error", "all_targets_failed");
+  return refuse(502, message, "upstream_error", "all_targets_failed", {}, logged);
 }

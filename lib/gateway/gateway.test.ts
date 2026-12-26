@@ -215,6 +215,17 @@ describe("streaming", () => {
     expect(records[0]).toMatchObject({ ok: true, promptTokens: 1000 });
   });
 
+  it("does not call a stream complete while one of its choices is still being written", async () => {
+    const say = (index: number, content: string, finish_reason: string | null = null) => event({ ...chunk({}), choices: [{ index, delta: { content }, finish_reason }] });
+    const cut = [say(0, "short"), say(1, "a much"), say(0, "", "stop"), say(1, " longer")];
+    const up = await upstream((res, _body, call) => sendStream(res, call === 1 ? cut : [...cut, say(1, " one", "stop")]));
+    const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+    expect(await (await ask({ stream: true, n: 2 })).text()).toMatch(/ended early[^\n]*\n\n$/);
+    expect(records[0]).toMatchObject({ ok: false, target: A });
+    expect(await (await ask({ stream: true, n: 2 })).text()).toMatch(/ one[^\n]*\n\ndata: \[DONE\]\n\n$/);
+    expect(records[1]).toMatchObject({ ok: true });
+  });
+
   it("turns a whole reply into a stream when a router ignores `stream`", async () => {
     const reply = completion("whole");
     reply.choices[0] = { index: 0, message: { role: "assistant", content: "whole", tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }] }, finish_reason: "tool_calls" } as never;
@@ -222,6 +233,14 @@ describe("streaming", () => {
     const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
     expect(await readStrictly(await ask({ stream: true }))).toMatchObject({ content: "whole", finish: "tool_calls", tools: [{ id: "c", name: "f", arguments: "{}" }] });
     expect(records[0]).toMatchObject({ ok: true, stream: true, promptTokens: 1000 });
+  });
+
+  it("keeps the logprobs of a whole reply it turns into a stream", async () => {
+    const logprobs = { content: [{ token: "hi", logprob: -0.1, bytes: null, top_logprobs: [] }] };
+    const up = await upstream((res) => sendJson(res, 200, completion("hi", { choices: [{ index: 0, message: { role: "assistant", content: "hi" }, logprobs, finish_reason: "stop" }] })));
+    const { ask } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+    const text = await (await ask({ stream: true, logprobs: true })).text();
+    expect(JSON.parse(text.split("\n\n")[0].slice(6)).choices[0]).toEqual({ index: 0, delta: { role: "assistant", content: "hi" }, logprobs, finish_reason: null });
   });
 });
 
@@ -254,6 +273,7 @@ describe("failing over", () => {
   const failingStreams: [string, Answer, string][] = [
     ["an error as the first event", (res) => sendStream(res, [event({ error: { message: "no capacity", code: 503 } }), event("[DONE]")]), "no capacity"],
     ["an error after comments and a chunk that only names the role", (res) => sendStream(res, [": hi\n\n", event(chunk({ role: "assistant", content: "" })), event({ error: { message: "died early" }, choices: [{ delta: {}, finish_reason: "error" }] })]), "died early"],
+    ["an error after a first chunk with an empty finish_reason", (res) => sendStream(res, [event(chunk({ role: "assistant", content: "" }, "")), event({ error: { message: "died early" } })]), "died early"],
     ["a stream that ends before it says anything", (res) => sendStream(res, [": hi\n\n", event(chunk({ role: "assistant" }))]), "the stream ended without an answer"],
     ["an empty stream", (res) => sendStream(res, [event("[DONE]")]), "the stream ended without an answer"],
     ["comments and nothing else", (res) => {
@@ -336,6 +356,7 @@ describe("failing over", () => {
     expect(res.status).toBe(502);
     const e = await errorOf(res);
     expect(e.code).toBe("all_targets_failed");
+    expect(e.message).toMatch(/^No router or model answered\. /);
     expect(e.message).toContain(`${A}: HTTP 503: overloaded; ${B}: Network error: connect ECONNREFUSED ${new URL(gone.url).host}; ${C}: not set up: add MARTIAN_API_KEY and MARTIAN_BASE_URL`);
     expect(records[0]).toMatchObject({ ok: false, status: 502, target: null });
     expect(records[0].failed.map((f) => f.status)).toEqual([503, null, null]);
@@ -351,11 +372,197 @@ describe("failing over", () => {
     expect((await errorOf(res)).code).toBe("rate_limit_exceeded");
   });
 
+  it("asks for no longer a wait than its own rests, and reads a reset time in milliseconds", async () => {
+    let headers: () => Record<string, string> = () => ({ "retry-after": "86400" });
+    const up = await upstream((res) => sendJson(res, 429, {}, headers()));
+    const { ask } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
+    expect((await ask({})).headers.get("retry-after")).toBe("60");
+    headers = () => ({ "x-ratelimit-reset": String(Date.now() + 30_000) });
+    expect(["29", "30"]).toContain((await ask({})).headers.get("retry-after"));
+  });
+
   it("never lets a router's key into an error", async () => {
     const up = await upstream((res) => sendJson(res, 403, { error: { message: "Bearer key-of-openrouter may not do this" } }));
     const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
     expect(await (await ask({})).text()).not.toContain("key-of-openrouter");
     expect(records[0].failed[0].error).toBe("HTTP 403: Bearer *** may not do this");
+  });
+
+  const KEY = "sk-or-v1-SECRETSECRETSECRET";
+  const leaks: [string, Answer, string?][] = [
+    ["a 400 that repeats the request's headers", (res) => sendJson(res, 400, { error: { message: "bad header" }, headers: { authorization: `Bearer ${KEY}` } })],
+    ["a message cut off inside the key", (res) => sendJson(res, 403, { error: { message: `${"x".repeat(285)}${KEY}` } })],
+    ["an error without a message, cut off inside the key", (res) => sendJson(res, 200, { error: { pad: "x".repeat(160), sent: KEY } })],
+    ["an error in the middle of a stream", (res) => sendStream(res, [event(chunk({ content: "a" })), event({ error: { message: `Bearer ${KEY} was revoked` } })])],
+    ["a key that cannot be sent as a header", () => {}, `${KEY}\nSECRET=2`],
+  ];
+  it.each(leaks)("keeps the key out of the reply and the log on %s", async (_name, answer, apiKey = KEY) => {
+    const up = await upstream(answer);
+    const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url, { apiKey }) }, { routes: routesTo(A) });
+    expect(await (await ask({ stream: true })).text()).not.toContain("SECRET");
+    expect(records).toHaveLength(1);
+    expect(JSON.stringify(records)).not.toContain("SECRET");
+    expect(records[0].ok).toBe(false);
+  });
+
+  const written: [string, (key: string) => string][] = [
+    ["as it is", (key) => key],
+    ["with escaped slashes", (key) => key.replaceAll("/", "\\/")],
+    ["with escaped symbols", (key) => key.replace(/[^\w]/g, (c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`)],
+  ];
+  it.each(written)("hides a key with symbols in it, written %s", async (_name, write) => {
+    const key = "sk/SECRET+SECRET==";
+    const said = `{"error":{"message":"Bearer ${write(key)} is not valid"}}`;
+    const events = [event(chunk({ content: "a" })), event(said)];
+    const up = await upstream((res, body, call) => (call === 3 ? sendStream(res, events) : void res.writeHead(call === 1 ? 403 : 400, { "content-type": "application/json" }).end(said)));
+    const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url, { apiKey: key }) }, { routes: routesTo(A) });
+    for (const stream of [false, false, true]) {
+      const text = await (await ask({ stream })).text();
+      expect(text).toContain("Bearer *** is not valid");
+      expect(text).not.toContain("SECRET");
+    }
+    expect(JSON.stringify(records)).not.toContain("SECRET");
+    expect(records[1].error).toBe("HTTP 400: Bearer *** is not valid");
+  });
+
+  it("leaves errors alone when the key is a placeholder", async () => {
+    const tooLong = { error: { message: "This model's maximum context length is 8192 tokens.", code: "context_length_exceeded" } };
+    const up = await upstream((res) => sendJson(res, 400, tooLong));
+    const { ask } = gatewayOver({ openrouter: routerAt("openrouter", up.url, { apiKey: "x" }) }, { routes: routesTo(A) });
+    expect(await (await ask({})).json()).toEqual(tooLong);
+  });
+
+  it("passes an error event on as it came when the key is not in it", async () => {
+    const last = event({ error: { message: "Provider disconnected", code: 502, metadata: { provider: "x" } } });
+    const up = await upstream((res) => sendStream(res, [event(chunk({ content: "a" })), last]));
+    const { ask } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+    expect(await (await ask({ stream: true })).text()).toBe(event(chunk({ content: "a" })) + last);
+  });
+});
+
+describe("a 400 or 422", () => {
+  const retired = { message: "openai/gpt-4o-mini is not a valid model ID", code: 400 };
+  const tooLong = { message: "This model's maximum context length is 8192 tokens. However, your messages resulted in 9001 tokens.", type: "invalid_request_error", code: "context_length_exceeded" };
+
+  const aboutTarget: [string, Answer][] = [
+    ["a retired model", (res) => sendJson(res, 400, { error: retired })],
+    ["an unknown model, by its code", (res) => sendJson(res, 400, { error: { message: "No can do", code: "model_not_found" } })],
+    ["a model that is gone", (res) => sendJson(res, 400, { error: { message: "The model `mixtral-8x7b-32768` has been decommissioned and is no longer supported." } })],
+    ["a prompt longer than the model takes", (res) => sendJson(res, 400, { error: tooLong })],
+    ["a prompt that is too long, in other words", (res) => sendJson(res, 422, { type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } })],
+    ["an error that wraps the provider's own", (res) => sendJson(res, 400, { error: { message: "Provider returned error", code: 400, metadata: { raw: JSON.stringify({ error: tooLong }) } } })],
+    ["a model the router does not offer", (res) => sendJson(res, 400, { error: { message: "The requested model is not supported.", param: "model", code: "model_not_supported" } })],
+    ["a model named only by the field", (res) => sendJson(res, 400, { error: { message: "Not one of ours", param: "model" } })],
+    ["a model that does not exist, in few words", (res) => sendJson(res, 400, { error: { message: "Model Not Exist", type: "invalid_request_error", code: "invalid_request_error" } })],
+    ["an unsupported model", (res) => sendJson(res, 422, { detail: "Unsupported model: openai/gpt-4o-mini" })],
+    ["a model that was removed, in plain text", (res) => void res.writeHead(400, { "content-type": "text/plain" }).end("Model `x` has been removed")],
+    ["the same inside a 200 reply", (res) => sendJson(res, 200, { error: { ...tooLong, code: 400 } })],
+    ["the same inside a 200 reply, with only its code in words", (res) => sendJson(res, 200, { error: tooLong })],
+    ["the same as the first event of a stream", (res) => sendStream(res, [event({ error: { ...tooLong, code: 400 } })])],
+  ];
+
+  it.each(aboutTarget)("goes to the next target, and is not held against this one: %s", async (_name, answer) => {
+    const first = await upstream(answer);
+    const second = await upstream(ok("saved"));
+    const { ask, records, gateway } = gatewayOver({ openrouter: routerAt("openrouter", first.url), requesty: routerAt("requesty", second.url) });
+    for (let i = 0; i < 4; i++) {
+      const res = await ask({ stream: i % 2 === 1 });
+      expect(res.headers.get("x-tejrouter-target")).toBe(B);
+      expect(await res.text()).toContain("saved");
+    }
+    expect(gateway.status().coolingDown).toEqual([]);
+    expect(first.seen).toHaveLength(4);
+    expect(records[0].failed).toMatchObject([{ target: A, status: expect.any(Number) }]);
+    expect(records[0].failed[0].status! < 429).toBe(true);
+  });
+
+  it("comes back as the first one was when nobody answers", async () => {
+    const said = JSON.stringify({ error: retired }, null, 1);
+    const first = await upstream((res) => void res.writeHead(400, { "content-type": "application/json", "x-request-id": "r-1" }).end(said));
+    const second = await upstream((res) => sendJson(res, 422, { error: tooLong }));
+    const third = await upstream(down);
+    const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", first.url), requesty: routerAt("requesty", second.url), martian: routerAt("martian", third.url) }, { routes: routesTo(C, A, B) });
+    const res = await ask({});
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe(said);
+    expect(res.headers.get("content-type")).toBe("application/json");
+    expect(res.headers.get("x-request-id")).toBe("r-1");
+    expect(res.headers.get("x-tejrouter-failed")).toBe("3");
+    expect(records).toMatchObject([{ ok: false, status: 400, target: null, error: `HTTP 400: ${retired.message}`, failed: [{ target: C, status: 503 }, { target: A, status: 400 }, { target: B, status: 422 }] }]);
+  });
+
+  it.each([
+    ["a reply", (res: Parameters<Answer>[0]) => sendJson(res, 200, { id: "x", error: { message: "`top_p` must be at most 1", code: 422 } })],
+    ["a stream", (res: Parameters<Answer>[0]) => sendStream(res, [": hi\n\n", event({ error: { message: "`top_p` must be at most 1", code: 422 } })])],
+    ["a choice", (res: Parameters<Answer>[0]) => sendJson(res, 200, { choices: [{ error: { message: "`top_p` must be at most 1", code: 422 } }] })],
+  ])("is the caller's too when %s with status 200 holds it", async (_name, answer) => {
+    const up = await upstream(answer);
+    const spare = await upstream(ok("never"));
+    const { ask, records, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url), requesty: routerAt("requesty", spare.url) });
+    for (let i = 0; i < 4; i++) {
+      const res = await ask({ stream: true });
+      expect(res.status).toBe(422);
+      expect(res.headers.get("content-type")).toBe("application/json");
+      expect(await res.json()).toEqual({ error: { message: "`top_p` must be at most 1", code: 422 } });
+    }
+    expect(spare.seen).toHaveLength(0);
+    expect(gateway.status().coolingDown).toEqual([]);
+    expect(records[0]).toMatchObject({ target: A, ok: false, status: 422, error: "`top_p` must be at most 1", failed: [] });
+  });
+
+  const aboutModels = "Our ML model from 2019 was retired. How large is its context window?";
+  it.each([
+    ["a refusal with the prompt next to it", { error: { message: "Content policy violation", code: "content_policy_violation", input: aboutModels } }],
+    ["a validation error that lists the input", { detail: [{ type: "less_than_equal", loc: ["body", "top_p"], msg: "Input should be at most 1", input: { messages: [aboutModels] } }] }],
+    ["a provider's error that repeats the input", { error: { message: "Provider returned error", code: 400, metadata: { raw: JSON.stringify({ error: { message: "Flagged", input: aboutModels } }) } } }],
+  ])("is not taken for one about the model because the prompt speaks of models: %s", async (_name, said) => {
+    const up = await upstream((res) => sendJson(res, 400, said));
+    const spare = await upstream(ok("never"));
+    const { ask } = gatewayOver({ openrouter: routerAt("openrouter", up.url), requesty: routerAt("requesty", spare.url) });
+    const res = await ask({ messages: [{ role: "user", content: aboutModels }] });
+    expect([res.status, await res.json()]).toEqual([400, said]);
+    expect(spare.seen).toHaveLength(0);
+  });
+
+  it("closes the call when it is the first event of a stream that stays open", async () => {
+    const up = await upstream((res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(event({ error: { message: "bad top_p", code: 422 } }));
+    });
+    const { ask } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+    for (let i = 0; i < 5; i++) expect((await ask({ stream: true })).status).toBe(422);
+    await vi.waitFor(() => expect(up.cut).toBe(5));
+  });
+
+  it("comes straight back from a target the caller named", async () => {
+    const up = await upstream((res, body) => (body.stream ? sendStream(res, [event({ error: retired })]) : sendJson(res, 400, { error: retired })));
+    const spare = await upstream(ok("never"));
+    const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url), requesty: routerAt("requesty", spare.url) });
+    for (const stream of [false, true]) {
+      const res = await ask({ model: A, stream });
+      expect([res.status, await res.json()]).toEqual([400, { error: retired }]);
+    }
+    expect(spare.seen).toHaveLength(0);
+    expect(records).toMatchObject([{ target: A, status: 400, failed: [] }, { target: A, status: 400, failed: [] }]);
+  });
+
+  it("is not held against a target when it ends a stream", async () => {
+    const up = await upstream((res) => sendStream(res, [event(chunk({ content: "a" })), event({ error: { message: "Flagged", code: 400 } })]));
+    const { ask, records, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+    for (let i = 0; i < 4; i++) await (await ask({ stream: true })).text();
+    expect(records[3]).toMatchObject({ ok: false, error: "Flagged" });
+    expect(gateway.status().coolingDown).toEqual([]);
+  });
+
+  it("is told apart on a Responses API router as well", async () => {
+    const up = await upstream((res) => sendStream(res, [event({ type: "response.failed", response: { status: "failed", error: { code: "context_length_exceeded", message: "Your input exceeds the context window of this model." } } })]));
+    const spare = await upstream(ok("saved"));
+    const { ask, records, gateway } = gatewayOver({ ramp: routerAt("ramp", up.url), openrouter: routerAt("openrouter", spare.url) }, { routes: routesTo("ramp=small", A) });
+    for (let i = 0; i < 4; i++) expect((await ask({})).status).toBe(200);
+    expect(records[0].failed).toMatchObject([{ status: 400, error: "Stream error: Your input exceeds the context window of this model." }]);
+    expect(gateway.status().coolingDown).toEqual([]);
+    const pinned = await ask({ model: "ramp=small" });
+    expect([pinned.status, (await errorOf(pinned)).message]).toEqual([400, "Stream error: Your input exceeds the context window of this model."]);
   });
 });
 
@@ -414,6 +621,39 @@ describe("resting failed targets", () => {
     const { ask, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
     for (let i = 0; i < 3; i++) await (await ask({ stream: true })).text();
     expect(gateway.status().coolingDown.map((c) => c.target)).toEqual([A]);
+  });
+
+  it("keeps the rest a target asked for when an older stream from it ends well", async () => {
+    let at = 0;
+    let end = () => {};
+    const up = await upstream(async (res, _body, call) => {
+      if (call !== 1) return call === 2 ? sendJson(res, 429, {}, { "retry-after": "60" }) : ok("back")(res);
+      res.writeHead(200, { "content-type": "text/event-stream" }).write(event(chunk({ content: "slow" })));
+      await new Promise<void>((resolve) => (end = resolve));
+      res.end(event(chunk({}, "stop")) + event("[DONE]"));
+    });
+    const spare = await upstream(ok("spare"));
+    const { ask, gateway, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url), requesty: routerAt("requesty", spare.url) }, { now: () => at });
+    const older = await ask({ stream: true });
+    at += 1000;
+    await ask({});
+    end();
+    await older.text();
+    expect(records[1]).toMatchObject({ ok: true, target: A, stream: true });
+    expect(gateway.status().coolingDown).toEqual([{ target: A, forMs: 60_000 }]);
+    // A call made since then is news: the target answers again.
+    at += 1000;
+    expect((await ask({ model: A })).status).toBe(200);
+    expect(gateway.status().coolingDown).toEqual([]);
+  });
+
+  it("does not shorten a rest when the target fails again during it", async () => {
+    const up = await upstream((res, _body, call) => (call === 1 ? sendJson(res, 429, {}, { "retry-after": "60" }) : call === 2 ? sendJson(res, 429, {}) : down(res)));
+    const { ask, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { now: () => 0 });
+    for (let i = 0; i < 5; i++) {
+      await ask({ model: A });
+      expect(gateway.status().coolingDown).toEqual([{ target: A, forMs: 60_000 }]);
+    }
   });
 });
 
@@ -613,6 +853,53 @@ describe("callers", () => {
     expect(gateway.status().spentUsd).toBe(0);
   });
 
+  describe("counting replies that end without a cost towards the spend limit", () => {
+    // 4,000 characters in (3,000 of text and 1,000 of a tool call), and 400 out, at list price.
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "x".repeat(3000) }, { type: "image_url", image_url: { url: `data:image/png;base64,${"A".repeat(100_000)}` } }] },
+      { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "y".repeat(1000) } }] },
+    ];
+    const guess = (1000 * 0.15 + 100 * 0.6) / 1e6;
+    const said = [event(chunk({ role: "assistant", content: "z".repeat(200) })), event(chunk({ tool_calls: [{ index: 0, function: { arguments: "z".repeat(200) } }] }))];
+
+    const ends: [string, string[], (res: Parameters<Answer>[0]) => unknown, number][] = [
+      ["the caller stops", said, () => {}, 2],
+      ["the caller leaves once the text is complete", [...said, event(chunk({}, "stop"))], () => {}, 3],
+      ["the router breaks it off", said, (res) => res.end(), Infinity],
+      ["the router never reports its tokens", [...said, event(chunk({}, "stop")), event("[DONE]")], (res) => res.end(), Infinity],
+    ];
+    it.each(ends)("when %s", async (_name, parts, then, reads) => {
+      const up = await upstream((res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" }).write(parts.join(""));
+        return then(res);
+      });
+      const { ask, records, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { maxSpendUsd: guess });
+      const reader = (await ask({ stream: true, messages })).body!.getReader();
+      for (let i = 0; i < reads && !(await reader.read()).done; i++);
+      await reader.cancel();
+      expect(gateway.status().spentUsd).toBeCloseTo(guess, 12);
+      // The log only says what is known.
+      expect(records[0]).toMatchObject({ target: A, costUsd: null, costSource: null, completionTokens: null });
+      expect((await ask({ messages })).status).toBe(402);
+    });
+
+    it("counts tool definitions, all choices, and a whole reply without usage", async () => {
+      const choice = (index: number) => ({ index, message: { role: "assistant", content: "z".repeat(200) }, finish_reason: "stop" });
+      const up = await upstream((res) => sendJson(res, 200, completion("", { choices: [choice(0), choice(1)], usage: undefined })));
+      const { ask, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+      const tools = [{ type: "function", function: { name: "f", description: "d".repeat(4000) } }];
+      await ask({ messages: [{ role: "user", content: "hi" }], tools });
+      expect(gateway.status().spentUsd).toBeCloseTo((((2 + JSON.stringify(tools).length) / 4) * 0.15 + 100 * 0.6) / 1e6, 12);
+    });
+
+    it("not when nobody started to answer", async () => {
+      const up = await upstream((res) => sendStream(res, [event(chunk({ role: "assistant" })), event({ error: { message: "no" } })]));
+      const { ask, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+      expect((await ask({ stream: true, messages })).status).toBe(502);
+      expect(gateway.status().spentUsd).toBe(0);
+    });
+  });
+
   it("wants its key when it has one, and tells strangers nothing about the traffic", async () => {
     const up = await upstream(ok("x"));
     const { ask, records, gateway } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { apiKey: "secret" });
@@ -667,6 +954,94 @@ describe("callers", () => {
     const broken = gatewayOver({}, { resolve: () => { throw new Error("no env"); } });
     expect((await broken.ask({})).status).toBe(502);
     expect(broken.records).toHaveLength(1);
+  });
+
+  describe("prompts in error messages", () => {
+    const secret = "Patient John Doe:\nhas \"HIV\" since 2019";
+    const messages = [{ role: "system", content: "You are a careful assistant." }, { role: "user", content: [{ type: "text", text: secret }] }];
+    const told = JSON.stringify([{ type: "string_type", loc: ["body", "messages", 0], msg: "Input should be a valid string", input: messages[1] }]);
+    const quoting: [string, Answer, number, string][] = [
+      ["a refusal", (res) => sendJson(res, 400, { error: { message: `Flagged: ${secret}`, type: "invalid_request_error", code: "content_policy" } }), 400, "HTTP 400 content_policy"],
+      ["a validation error", (res) => sendJson(res, 422, { detail: JSON.parse(told) }), 422, "HTTP 422"],
+      ["a server error", (res) => sendJson(res, 500, { error: { message: `Could not parse ${JSON.stringify(secret)}`, code: 500 } }), 502, "HTTP 500"],
+      ["an error in a 200 reply", (res) => sendJson(res, 200, { error: { message: `Could not parse ${secret}`, code: 503, type: "overloaded" } }), 502, "error 503 overloaded"],
+      ["an error in the middle of a stream", (res) => sendStream(res, [event(chunk({ content: "a" })), event({ error: { message: `Flagged: ${secret}` } })]), 200, "error"],
+    ];
+    it.each(quoting)("stay out of the log on %s, but reach the caller", async (_name, answer, status, brief) => {
+      const up = await upstream(answer);
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
+      const res = await ask({ stream: status === 200, messages });
+      expect(res.status).toBe(status);
+      expect(await res.text()).toContain("John Doe");
+      const logged = JSON.stringify(records);
+      for (const word of ["Patient", "John", "HIV", "2019"]) expect(logged).not.toContain(word);
+      expect(records[0].failed[0]?.error ?? records[0].error).toBe(`${brief} (message left out: it may repeat part of the prompt)`);
+    });
+
+    it("are found behind the escapes of an error in an unknown shape", async () => {
+      const up = await upstream((res) => void res.writeHead(422, { "content-type": "application/json" }).end('{"errors":[{"input":"\\u60a3\\u8005\\u5f20\\u4e09\\u786e\\u8bca\\u60a3\\u6709\\u764c\\u75c7\\u8bf7\\u5199\\u4fe1"}]}'));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+      await ask({ messages: [{ role: "user", content: "患者张三确诊患有癌症请写信" }] });
+      expect(records[0].error).toBe("HTTP 422 (message left out: it may repeat part of the prompt)");
+    });
+
+    const scan = "https://files.example/patients/john-doe-hiv-scan.png?sig=abcdef0123456789";
+    const elsewhere: [string, object, string][] = [
+      ["a link to an image", { role: "user", content: [{ type: "image_url", image_url: { url: scan } }] }, `Failed to download image from ${scan}`],
+      ["a file name", { role: "user", content: [{ type: "file", file: { filename: "john-doe-hiv-results.pdf", file_data: "data:application/pdf;base64,AAAA" } }] }, "Could not read john-doe-hiv-results.pdf"],
+      ["what a function was called with", { role: "assistant", content: null, function_call: { name: "find", arguments: '{"patient":"john-doe-hiv"}' } }, 'Bad arguments {"patient":"john-doe-hiv"}'],
+      ["reasoning that is sent back", { role: "assistant", content: "ok", reasoning_content: "The patient john-doe-hiv is ill" }, "Unexpected reasoning: The patient john-doe-hiv is ill"],
+      ["text behind escapes", { role: "user", content: "Пациент Иван Петров болен" }, "Bad input: john-doe-hiv \\u041f\\u0430\\u0446\\u0438\\u0435\\u043d\\u0442 \\u0418\\u0432\\u0430\\u043d \\u041f\\u0435\\u0442\\u0440\\u043e\\u0432"],
+    ];
+    it.each(elsewhere)("are found in %s", async (_name, message, said) => {
+      const up = await upstream((res) => sendJson(res, 400, { error: { message: said } }));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+      expect((await errorOf(await ask({ messages: [message] }))).message).toBe(said);
+      expect(records[0].error).toBe("HTTP 400 (message left out: it may repeat part of the prompt)");
+    });
+
+    it("are assumed in the error when the prompt is too long to search", async () => {
+      const up = await upstream((res) => sendJson(res, 400, { error: { message: "maximum context length is 8192", code: "context_length_exceeded" } }));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
+      await ask({ messages: [{ role: "user", content: "word ".repeat(200_000) }] });
+      expect(records[0].failed[0].error).toBe("HTTP 400 context_length_exceeded (message left out: it may repeat part of the prompt)");
+    });
+
+    it("stay in the log with --record", async () => {
+      const up = await upstream(quoting[0][1]);
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { record: true });
+      await ask({ messages });
+      expect(records[0].error).toBe(`HTTP 400: Flagged: ${secret}`);
+    });
+
+    it("do not cost the log an error that says something else", async () => {
+      const up = await upstream((res) => sendJson(res, 403, { error: { message: "Invalid API key: this key was disabled by its owner" } }));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
+      for (const content of ["hi", "Is this key by the owner of the API?", secret]) await ask({ messages: [{ role: "user", content }] });
+      for (const r of records) expect(r.failed[0].error).toBe("HTTP 403: Invalid API key: this key was disabled by its owner");
+    });
+
+    it("are not seen in the middle of the router's own words", async () => {
+      const said = "Invalid API key. Error while mapping the latest opened image_url of a model.";
+      const up = await upstream((res) => sendJson(res, 403, { error: { message: said } }));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) }, { routes: routesTo(A) });
+      for (const text of ["test", "ping", "open", "mode"]) await ask({ messages: [{ role: "user", content: [{ type: "text", text }, { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "high" } }] }] });
+      expect(records.map((r) => r.failed[0].error)).toEqual(Array(4).fill(`HTTP 403: ${said}`));
+    });
+
+    it("hide a short prompt that is quoted whole", async () => {
+      const up = await upstream((res) => sendJson(res, 400, { error: { message: 'Unsafe input: "hunter2"' } }));
+      const { ask, records } = gatewayOver({ openrouter: routerAt("openrouter", up.url) });
+      await ask({ messages: [{ role: "user", content: "hunter2" }] });
+      expect(records[0].error).not.toContain("hunter2");
+    });
+
+    it("do not come from a body that is not JSON either", async () => {
+      const { ask, records } = gatewayOver({});
+      const res = await ask('{"messages":[{"role":"user","content": My password is hunter2}]}');
+      expect((await errorOf(res)).message).toMatch(/^The request body is not valid JSON: /);
+      expect(records[0].error).toBe("The request body is not valid JSON.");
+    });
   });
 
   it("records prompts and replies only when both are plain and complete", async () => {

@@ -13,6 +13,7 @@ export type RouteReason = "recognised" | "named" | "default" | "pinned";
 export interface FailedAttempt {
   target: string;
   status: number | null;
+  /** Without --record, a router's message that may repeat part of the prompt is left out. */
   error: string;
   latencyMs: number;
 }
@@ -31,6 +32,7 @@ export interface TrafficRecord {
   ok: boolean;
   /** Status sent to the caller. */
   status: number;
+  /** Like the errors in `failed`, never part of the prompt without --record. */
   error?: string;
   /** The caller hung up before the reply was complete. */
   cancelled?: boolean;
@@ -39,6 +41,7 @@ export interface TrafficRecord {
   firstTokenMs: number | null;
   promptTokens: number | null;
   completionTokens: number | null;
+  /** Null when nobody said: often so for a stream that broke or that the caller stopped, since the cost comes last. */
   costUsd: number | null;
   costSource: "reported" | "estimated" | null;
   failed: FailedAttempt[];

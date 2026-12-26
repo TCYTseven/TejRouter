@@ -118,6 +118,32 @@ describe("callAsChat on a Responses API router", () => {
     expect(up.seen).toHaveLength(2);
   });
 
+  it("says so when the router takes no output limit as low as the one asked for", async () => {
+    const ignored = async (body: ChatBody) => {
+      const { up, res } = await call((r) => sendJson(r, 200, reply), body);
+      return [(await res).headers.get("x-tejrouter-ignored"), up.seen[0].body.max_output_tokens];
+    };
+    expect(await ignored({ max_tokens: 1 })).toEqual(["max_tokens", 16]);
+    expect(await ignored({ max_completion_tokens: 15, max_tokens: 100, user: "u-1" })).toEqual(["user, max_completion_tokens", 16]);
+    expect(await ignored({ max_tokens: 16 })).toEqual([null, 16]);
+    expect(await ignored({})).toEqual([null, undefined]);
+    const { signal } = new AbortController();
+    const practised = await callAsChat(routerAt("sim-greedy", "sim://greedy"), "sim/auto", { messages: [user], max_tokens: 1 }, signal);
+    expect(practised.headers.get("x-tejrouter-ignored")).toBeNull();
+  });
+
+  it("hands the caller's signal straight to the transport, so that nothing outlives the call", async () => {
+    const { signal } = new AbortController();
+    const used: unknown[] = [];
+    const transport = (async (_url: unknown, init?: RequestInit) => {
+      used.push(init?.signal);
+      return Response.json(reply);
+    }) as typeof fetch;
+    await callAsChat(routerAt("ramp", "http://x", { fetch: transport }), "m", { messages: [user] }, signal);
+    expect(used).toHaveLength(1);
+    expect(used[0]).toBe(signal);
+  });
+
   it("rejects when the stream fails before any text, and breaks the stream when it fails after", async () => {
     const failed = { type: "response.failed", response: { status: "failed", error: { message: "out of memory" } } };
     await expect((await call((r) => sendStream(r, [event(failed)]), { stream: true })).res).rejects.toThrow("out of memory");

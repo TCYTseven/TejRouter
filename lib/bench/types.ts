@@ -9,7 +9,8 @@ export type GraderSpec =
   | { kind: "numeric"; tolerance?: number; relative?: boolean }
   | { kind: "choice"; choices: string[] }
   | { kind: "regex"; pattern: string; flags?: string }
-  | { kind: "contains"; all?: string[]; any?: string[]; none?: string[] }
+  /** Each check that passes earns its share of the score. With `strict`, all of them have to pass to earn any. */
+  | { kind: "contains"; all?: string[]; any?: string[]; none?: string[]; strict?: boolean }
   | { kind: "json"; requiredKeys: string[]; expectedValues?: Record<string, unknown> }
   | { kind: "code"; language: "javascript"; functionName: string; tests: { args: unknown[]; expected: unknown }[] }
   | { kind: "constraints"; checks: ConstraintCheck[] };
