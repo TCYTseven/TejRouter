@@ -33,7 +33,7 @@ function spent(c: CostSum): string {
   return `${usd(c.knownUsd)}${c.unknownRequests ? ` and ${requests(c.unknownRequests)} of unknown cost` : ""}`;
 }
 
-function renderUsage(u: UsageReport, days: number, st: Style): string {
+function renderUsage(u: UsageReport, days: number, st: Style, asked?: string): string {
   const cost = (c: CostSum) => (c.knownUsd == null ? "unknown" : `${usd(c.knownUsd)}${c.unknownRequests ? "+" : ""}`);
   const out = [
     st.bold(`${requests(u.requests)} in the last ${days} day${days === 1 ? "" : "s"}: ${spent(u.cost)}`),
@@ -69,6 +69,8 @@ function renderUsage(u: UsageReport, days: number, st: Style): string {
     notes.push(
       `The same tokens at the list price of ${r.model} would have cost about ${usd(r.listPriceEstimateUsd)}, against ${usd(r.served.knownUsd)} (${requests(r.requests)} compared). A different model writes replies of a different length, so take it as a rough guide.`,
     );
+  } else if (asked) {
+    notes.push(r ? "No request has both token counts and a known cost, so there is nothing to compare." : `The list price of ${asked} is not known, so there is nothing to compare with.`);
   }
   if (notes.length) out.push("", st.bold("Notes"), ...notes.map((n) => `- ${n}`));
   return out.join("\n");
@@ -85,7 +87,7 @@ export async function usage(flags: Flags): Promise<number> {
   const { records, days } = await load(flags);
   const report = summarizeUsage(records, reference ? { reference } : {});
   if (flags.json) console.log(JSON.stringify(report, null, 2));
-  else console.log(records.length ? renderUsage(report, days, style(colorOn(process.stdout))) : nothing(days));
+  else console.log(records.length ? renderUsage(report, days, style(colorOn(process.stdout)), referenceOf(flags)) : nothing(days));
   return 0;
 }
 

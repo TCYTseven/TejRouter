@@ -152,6 +152,8 @@ describe("serve, usage and collect", () => {
     expect(r.out).toMatch(/openrouter=large\s+2\s+0\s+\$0\.0400/);
     expect(r.out).toMatch(/requesty=any\s+0\s+1/);
     expect(JSON.parse((await tejrouter("usage", "--json")).out)).toMatchObject({ requests: 4, answered: 3, rescued: 1 });
+    expect((await tejrouter("usage", "--reference", "openrouter=openai/gpt-4o")).out).toContain("at the list price of openai/gpt-4o would have cost about");
+    expect((await tejrouter("usage", "--reference", "openrouter=large")).out).toContain("The list price of openrouter=large is not known");
     expect(await tejrouter("usage", "--reference", "nope=x")).toMatchObject({ code: 2, err: expect.stringContaining('Unknown router "nope"') });
   });
 
