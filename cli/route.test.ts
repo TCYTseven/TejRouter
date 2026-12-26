@@ -124,7 +124,9 @@ describe("from a run to routes", () => {
 
     const json = await tejrouter("learn", file("run.json"), "--out", at, "--prefer", "accuracy", "--json");
     expect(JSON.parse(json.out)).toMatchObject({ savedTo: at });
-    expect(json.err).toContain(`${at}.bak`);
+    expect(json.err).toContain(`${at}.bak.2`);
+    // The first backup may hold work done by hand, so a second one does not take its place.
+    expect(JSON.parse(readFileSync(`${at}.bak`, "utf8"))).toEqual(edited);
   });
 
   it("does not replace a file it did not write", async () => {
@@ -277,7 +279,7 @@ describe("serve, usage and collect", () => {
     });
     const asked = await tejrouter("collect", "--out", file("json/asked.jsonl"), "--reference", "openrouter=large", "--json");
     expect(asked.err).toContain("Asking openrouter=large");
-    expect(JSON.parse(asked.out).reference).toEqual({ target: "openrouter=large", agreed: 3, withoutAnswer: 0, spentUsd: expect.closeTo(0.06, 9), stopped: null });
+    expect(JSON.parse(asked.out).reference).toEqual({ target: "openrouter=large", agreed: 3, withoutAnswer: 0, failed: 0, spentUsd: expect.closeTo(0.06, 9), stopped: null });
     const none = await tejrouter("collect", "--out", file("json/none.jsonl"), "--days", "0", "--json");
     expect(none).toMatchObject({ code: 1, err: expect.stringContaining("No requests") });
     expect(JSON.parse(none.out)).toMatchObject({ savedTo: null, tasks: 0 });
@@ -353,6 +355,63 @@ describe("serve, usage and collect", () => {
     }
   });
 
+  /** Records what the app was told for each prompt, then has a reference model answer the same prompts. */
+  async function askReference(name: string, prompts: string[], reply: (model: string, prompt: string) => string | [number, object]) {
+    const router = await startUpstream((res, body) => {
+      const r = reply(body.model as string, (body.messages as { content: string }[])[0].content);
+      if (typeof r === "string") sendJson(res, 200, completion(r));
+      else sendJson(res, ...r);
+    });
+    process.env.OPENROUTER_BASE_URL = router.url;
+    process.env.TEJROUTER_TRAFFIC_DIR = file(name);
+    try {
+      const s = await startServer({ routers: "openrouter=app", port: "0", record: true });
+      for (const p of prompts) await (await ask(s.url, p)).text();
+      await s.close();
+      const r = await tejrouter("collect", "--out", file(`${name}.jsonl`), "--reference", "openrouter=strong");
+      return { ...r, tasks: existsSync(file(`${name}.jsonl`)) ? parseTasksFile(readFileSync(file(`${name}.jsonl`), "utf8")).tasks : [] };
+    } finally {
+      process.env.OPENROUTER_BASE_URL = good.url;
+      process.env.TEJROUTER_TRAFFIC_DIR = file("traffic");
+      await router.close();
+    }
+  }
+  const eight = (question: (i: number) => string) => Array.from({ length: 8 }, (_, i) => question(i));
+
+  it("takes the app's shorter wording when the reference model means the same", async () => {
+    const level = (prompt: string) => (/urgent/.test(prompt) ? "High" : "Low");
+    const labels = await askReference("wordy", eight((i) => `How high is the priority? Ticket ${i}${i % 2 ? ", urgent" : ""}`), (model, p) => (model === "app" ? level(p) : `${level(p)} priority`));
+    expect(labels.out).toContain("gave the same answer your app got on 8 of 8");
+    for (const t of labels.tasks) expect([t.expected, grade(t, String(t.expected)).score, grade(t, `${t.expected} priority`).score]).toEqual([expect.stringMatching(/^(High|Low)$/), 1, 1]);
+
+    const days = await askReference("days", eight((i) => `How many days are in ${i + 2} weeks?`), (model, p) => `${7 * Number(/\d+/.exec(p)![0])}${model === "app" ? "" : " days"}`);
+    expect(days.out).toContain("gave the same answer your app got on 8 of 8");
+    for (const t of days.tasks) expect([t.expected, grade(t, String(t.expected)).score, grade(t, `${t.expected} days`).score]).toEqual([expect.stringMatching(/^\d+$/), 1, 1]);
+  });
+
+  it("keeps the reference model's own label when it uses the shorter one for something else", async () => {
+    const r = await askReference("levels", eight((i) => `What is the risk of case ${i}?`), (model, p) => (model === "app" || !/[15]\?/.test(p) ? "High" : "Very high"));
+    expect(r.tasks.filter((t) => t.expected === "Very high")).toHaveLength(2);
+  });
+
+  it("does not count the opposite answer as the same one", async () => {
+    const r = await askReference("contradicted", eight((i) => `Is email ${i} spam or not spam?`), (model, p) => (model === "app" || /[0246] /.test(p) ? "spam" : "not spam"));
+    expect(r.out).toContain("gave the same answer your app got on 4 of 8");
+  });
+
+  it("asks a reference model again when it is rate limited, and says when a call failed", async () => {
+    let calls = 0;
+    const r = await askReference("limited", ["Question 1", "Question 2"], (model, p) => {
+      if (model === "app") return "42";
+      if (p.endsWith("2")) return [401, { error: { message: "no access" } }];
+      return ++calls === 1 ? [429, { error: { message: "slow down" } }] : "42";
+    });
+    expect(calls).toBe(2);
+    expect(r.out).toContain("Wrote 1 task ");
+    expect(r.out).toContain("1 left out: the call to openrouter=strong failed.");
+    expect(r.out).not.toContain("no answer that can be checked");
+  });
+
   it("keeps the answers already paid for on Ctrl-C", async () => {
     let calls = 0;
     const slow = await startUpstream(async (res) => {
@@ -410,6 +469,7 @@ describe("serve, usage and collect", () => {
       await s.close();
     }
     process.env.TEJROUTER_SERVE_KEY = "secret";
+    await expect(startServer({ routers: "openrouter=large", host: "127.0.0.1:4141", port: "0" })).rejects.toThrow(/^Could not listen on 127\.0\.0\.1:4141:0 \(\w+\)\.$/);
     const locked = await startServer({ routers: "openrouter=large", host: "0.0.0.0", port: "0" });
     try {
       const at = `http://127.0.0.1:${new URL(locked.url).port}`;

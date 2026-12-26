@@ -320,20 +320,31 @@ export type Label = Pick<CollectedTask, "id" | "category" | "expected"> & { by: 
 /** A text that a model answers this many prompts of one kind with is a label rather than a name or a fact. */
 const LABEL_PROMPTS = 3;
 
+/** Whether a prompt lists `label` as one of the answers to give: 'High or very high', but not 'a very high wall'. */
+function offers(prompt: string, label: string): boolean {
+  const words = label.split(/[\s_-]+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const edge = String.raw`[,.;:/|"'\x60*()\[\]{}<>?!\n]|\b(?:or|and|vs)\b`;
+  return new RegExp(`(?:^|${edge}|\\n\\s*[-•\\d]+)[^\\S\\n]*${words.join("[\\s_-]+")}[^\\S\\n]*(?:$|${edge})`, "i").test(prompt);
+}
+
+const promptOf = ({ system = "", prompt = "", messages = [] }: CollectedTask) => [system, prompt, ...messages.map((m) => m.content)].join("\n").split("\n").map(normalizeText).join("\n");
+
 /**
  * "spam" also appears in "not spam", and "high" in "very high", so the contains grader would accept the other
- * label. Where both are in use, a reply with the longer one is not accepted. `labels` is where to look for them:
- * every answer known for this traffic, also those of prompts that are not in `answered`.
+ * label. Where both are in use, or the prompt offers both, a reply with the longer one is not accepted. `labels` is
+ * where to look for them: every answer known for this traffic, also those of prompts that are not in `answered`.
  */
 export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
   // By normalised label: how it is written, the negated labels made from it, and per kind and model the prompts it answers.
   const texts = new Map<string, string>();
+  const inUse = new Map<string, Set<string>>();
   const negations = new Map<string, Set<string>>();
   const uses = new Map<string, { category: string; prompts: Map<string, Set<string>> }>();
   for (const { id, category, expected, by } of labels) {
     if (typeof expected !== "string") continue;
     const label = normalizeText(expected);
     if (!texts.has(label)) texts.set(label, expected);
+    inUse.set(category, (inUse.get(category) ?? new Set()).add(label));
     const plain = /^(?:not|non|no)[\s_-]+(.+)$/.exec(label)?.[1];
     if (plain) negations.set(plain, (negations.get(plain) ?? new Set()).add(label));
     const key = JSON.stringify([category, by]);
@@ -356,12 +367,44 @@ export function tellLabelsApart(answered: Answered[], labels: Label[]): void {
     const given = task.grader === "contains" ? undefined : task.grader;
     if (typeof task.expected !== "string" || (given && given.kind !== "contains")) continue;
     const label = normalizeText(task.expected);
-    const others = [...new Set([...(negations.get(label) ?? []), ...(longer.get(inKind(task.category, label)) ?? [])])];
-    if (!others.length) continue;
-    const grader = onlyPhrase(task.expected, [...(given?.none ?? []), ...others.map((other) => texts.get(other)!)]);
+    const prompt = promptOf(task);
+    const denied = ["not ", "non-", "non ", "no "].map((no) => no + label);
+    const offered = [...denied, ...(inUse.get(task.category) ?? [])].filter((other) => other !== label && containsPhrase(other, label) && offers(prompt, other));
+    const others = new Set([...(given?.none ?? []), ...[...(negations.get(label) ?? []), ...(longer.get(inKind(task.category, label)) ?? []), ...offered].map((other) => texts.get(other) ?? other)]);
+    if (others.size === (given?.none ?? []).length) continue;
+    const grader = onlyPhrase(task.expected, [...others]);
     if (gradesRight({ expected: task.expected, grader }, reply)) task.grader = grader;
   }
 }
+
+/** Whether the grader of a task accepts a reply. Collected tasks hold no code, which is all that grading needs more for. */
+const accepts = (task: CollectedTask, reply: string) => gradeWith(taskOf({ expected: task.expected, grader: task.grader }), reply, () => ({ passed: 0, total: 1, failures: [] })).correct;
+
+/**
+ * Compares what the app was told with what a reference model says to the same prompts, both told apart from the other
+ * labels already. The reference has the last word on what is right, but where both mean the same, the shorter wording
+ * becomes the expected answer: "High" is in "High priority" as well, and not the other way round.
+ */
+export function settle(app: Answered[], reference: Answered[]): { tasks: CollectedTask[]; agreed: number } {
+  const own = new Set(reference.map(({ task }) => labelKey(task)));
+  let agreed = 0;
+  const tasks = reference.map(({ task, reply }, i) => {
+    const theirs = app[i];
+    if (!accepts(theirs.task, reply) && !accepts(task, theirs.reply)) return task;
+    agreed++;
+    const [short, long] = [theirs.task.expected, task.expected];
+    const shorter = typeof long === "string" && accepts(theirs.task, reply) && (typeof short === "number" || (typeof short === "string" && normalizeText(short).length < normalizeText(long).length));
+    // A model that says "High" to one prompt and "Very high" to another means two things by them.
+    if (!shorter || own.has(labelKey(theirs.task))) return task;
+    const { expected: _e, grader: _g, ...rest } = task;
+    void _e;
+    void _g;
+    return { ...rest, expected: short, ...(theirs.task.grader ? { grader: theirs.task.grader } : {}) };
+  });
+  return { tasks, agreed };
+}
+
+const labelKey = ({ category, expected }: CollectedTask) => JSON.stringify([category, typeof expected === "string" ? normalizeText(expected) : expected]);
 
 function idFor(chat: string, taken: Set<string>): string {
   // Two salted 32-bit hashes: one alone would clash about once in 100,000 prompts.
@@ -388,11 +431,11 @@ function spread(candidates: Answered[], limit: number): Answered[] {
 
 /**
  * Tasks from recorded traffic, newest first, at most `limit` (default 50) spread over the kinds.
- * One per prompt, with the newest reply that can be checked. `labels` has the answers of all of
- * them, also those over the limit. Every record that gave no task is counted in `skipped` under
+ * One per prompt, with the newest reply that can be checked, which `replies` has in the same
+ * order. `labels` has the answers of all of them, also those over the limit. Every record that gave no task is counted in `skipped` under
  * one plain reason, most common first.
  */
-export function collectTasks(records: TrafficRecord[], opts: { limit?: number } = {}): { tasks: CollectedTask[]; labels: Label[]; skipped: { reason: string; count: number }[] } {
+export function collectTasks(records: TrafficRecord[], opts: { limit?: number } = {}): { tasks: CollectedTask[]; replies: string[]; labels: Label[]; skipped: { reason: string; count: number }[] } {
   const { limit = 50 } = opts;
   const counts = new Map<string, number>();
   const skip = (reason: string, n = 1) => n > 0 && counts.set(reason, (counts.get(reason) ?? 0) + n);
@@ -431,6 +474,7 @@ export function collectTasks(records: TrafficRecord[], opts: { limit?: number } 
   skip(`over the limit of ${limit} tasks`, candidates.length - chosen.length);
   return {
     tasks: chosen.map((c) => c.task),
+    replies: chosen.map((c) => c.reply),
     labels,
     skipped: [...counts].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
   };

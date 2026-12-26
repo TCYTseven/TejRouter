@@ -53,6 +53,7 @@ describe("tejrouter", () => {
 
   it("lists the task sets and the routers", async () => {
     expect((await tejrouter("suites")).out).toMatch(/^Id\s+Tasks\s+Hard/);
+    expect(JSON.parse((await tejrouter("suites", "--json")).out)).toContainEqual({ id: "math", name: expect.any(String), tasks: expect.any(Number), hard: expect.any(Number), optional: false, description: expect.any(String) });
     const routers = JSON.parse((await tejrouter("routers", "--json")).out) as { id: string; simulated: boolean }[];
     expect(routers.filter((r) => r.simulated).map((r) => r.id)).toEqual(expect.arrayContaining(["sim-greedy", "sim-oracle"]));
   });

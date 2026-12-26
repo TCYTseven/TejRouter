@@ -126,7 +126,7 @@ export async function startServer(flags: Flags, onRecord?: (r: TrafficRecord) =>
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "EADDRINUSE") throw new UsageError(`Port ${port} is in use. Pick another with --port.`);
-    if (code === "EACCES" || code === "EADDRNOTAVAIL") throw new UsageError(`Could not listen on ${host}:${port} (${code}).`);
+    if (code && ["EACCES", "EADDRNOTAVAIL", "EAFNOSUPPORT", "EINVAL", "ENOTFOUND", "EAI_AGAIN"].includes(code)) throw new UsageError(`Could not listen on ${host}:${port} (${code}).`);
     throw e;
   }
   return {

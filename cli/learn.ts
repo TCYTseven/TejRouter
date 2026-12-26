@@ -1,4 +1,4 @@
-import { promises as fs, statSync } from "node:fs";
+import { existsSync, promises as fs, statSync } from "node:fs";
 import { CUSTOM_SUITE_ID, parseTasksFile } from "@/lib/bench/custom";
 import type { BenchRun } from "@/lib/bench/types";
 import { learnRoutes, promptText, ROUTES_FILE, type LearnReport, type Prefer, type RoutesFile } from "@/lib/routes";
@@ -45,7 +45,7 @@ function render(r: LearnReport, st: Style): string {
 
 /**
  * Write the routes without losing changes made by hand: a file `learn` did not write stays as it is, and one it
- * did is copied to .bak when the routes in it are different.
+ * did is copied to .bak when the routes in it are different, or to .bak.2 and so on when that name is taken.
  */
 async function save(file: string, routes: RoutesFile): Promise<{ replaced: boolean; backup: string | null }> {
   let old = "";
@@ -65,7 +65,11 @@ async function save(file: string, routes: RoutesFile): Promise<{ replaced: boole
       );
     }
     const content = (r: Partial<RoutesFile>) => JSON.stringify({ ...r, createdAt: "" });
-    if (content(there) !== content(routes)) await writeTo((backup = `${file}.bak`), old);
+    if (content(there) !== content(routes)) {
+      backup = `${file}.bak`;
+      for (let n = 2; existsSync(backup); n++) backup = `${file}.bak.${n}`;
+      await writeTo(backup, old);
+    }
   }
   await writeTo(file, `${JSON.stringify(routes, null, 2)}\n`);
   return { replaced: Boolean(old.trim()), backup };

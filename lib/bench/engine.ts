@@ -200,7 +200,7 @@ export function backoffMs(attempt: number, result: ChatResult, baseMs: number, r
   return exp * (0.5 + random()); // full jitter around the exponential step
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted || ms <= 0) return resolve();
     const t = setTimeout(done, ms);

@@ -45,7 +45,7 @@ next-env.d.ts
 
 # written by `tejrouter learn`, `tejrouter collect` and the dashboard; they hold text from real prompts
 /tejrouter.routes*.json
-/tejrouter.routes*.json.bak
+/tejrouter.routes*.json.bak*
 /traffic*.jsonl
 
 # written by AI coding tools; not part of the project

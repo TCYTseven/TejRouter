@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { parseTasksFile } from "@/lib/bench/custom";
-import { grade } from "@/lib/bench/graders";
-import { collectTasks, gradeableAnswer, tellLabelsApart, toJsonl, type Answered, type CollectedTask, type Label } from "@/lib/gateway/collect";
+import { backoffMs, isRetryable, MAX_RETRIES, sleep } from "@/lib/bench/engine";
+import { collectTasks, gradeableAnswer, settle, tellLabelsApart, toJsonl, type Answered, type CollectedTask } from "@/lib/gateway/collect";
 import { readTraffic, trafficDir } from "@/lib/gateway/log";
 import { summarizeUsage, type CostSum, type UsageReport } from "@/lib/gateway/usage";
 import { callChat } from "@/lib/providers/client";
@@ -108,17 +108,19 @@ interface ReferenceAnswers {
   agreed: number;
   /** Prompts that were sent and gave no answer that can be checked. */
   withoutAnswer: number;
+  /** Prompts whose call failed. */
+  failed: number;
   spentUsd: number;
   /** Why the rest was not sent. */
   stopped: "max-spend" | "interrupted" | null;
 }
 
 /** Ask a stronger model for the expected answers, and count how often it agrees with what the app got. */
-async function answerWith(reference: string, tasks: CollectedTask[], labels: Label[], maxSpend: number | undefined): Promise<ReferenceAnswers> {
+async function answerWith(reference: string, { tasks, replies, labels }: ReturnType<typeof collectTasks>, maxSpend: number | undefined): Promise<ReferenceAnswers> {
   const { providerId, model } = parseTarget(reference);
   const benchTasks = parseTasksFile(toJsonl(tasks)).tasks;
   const out: (Answered | null)[] = tasks.map(() => null);
-  let agreed = 0;
+  let failed = 0;
   let asked = 0;
   let spentUsd = 0;
   let next = 0;
@@ -129,16 +131,24 @@ async function answerWith(reference: string, tasks: CollectedTask[], labels: Lab
     while (next < tasks.length && !overBudget() && !stop.signal.aborted) {
       const i = next++;
       const { messages } = benchTasks[i];
-      const r = await callChat({ providerId, ...(model ? { model } : {}), messages, temperature: 0, maxTokens: 1024 });
+      const request = { providerId, ...(model ? { model } : {}), messages, temperature: 0, maxTokens: 1024 };
+      let r = await callChat(request);
       asked++;
       spentUsd += r.costUsd ?? 0;
+      // As the benchmark does: a rate limit or an outage of a moment should not cost a task.
+      for (let tries = 1; isRetryable(r) && tries <= MAX_RETRIES && !overBudget(); tries++) {
+        await sleep(backoffMs(tries, r, 1000), stop.signal);
+        if (stop.signal.aborted) break;
+        r = await callChat(request);
+        spentUsd += r.costUsd ?? 0;
+      }
       if (!r.ok) {
+        failed++;
         console.error(`${reference} did not answer ${tasks[i].id}: ${r.error}`);
         continue;
       }
       const answer = r.finishReason === "length" ? null : gradeableAnswer(r.text, messages);
       if (!answer) continue;
-      if ((await grade(benchTasks[i], r.text)).correct) agreed++;
       const { expected: _e, grader: _g, ...task } = tasks[i];
       void _e;
       void _g;
@@ -148,11 +158,12 @@ async function answerWith(reference: string, tasks: CollectedTask[], labels: Lab
   await Promise.all(Array.from({ length: 4 }, worker));
   ctrlC.release();
   const answered = out.filter((a) => a !== null);
-  const kept = answered.map((a) => a.task);
+  const app = tasks.map((task, i) => ({ task, reply: replies[i] })).filter((_, i) => out[i]);
   // The app may have seen a label that the reference never used, and the other way round.
-  tellLabelsApart(answered, [...labels, ...kept.map(({ id, category, expected }) => ({ id, category, expected, by: reference }))]);
+  tellLabelsApart([...app, ...answered], [...labels, ...answered.map(({ task: { id, category, expected } }) => ({ id, category, expected, by: reference }))]);
+  const { tasks: kept, agreed } = settle(app, answered);
   const stopped = asked === tasks.length ? null : ctrlC.interrupted ? "interrupted" : "max-spend";
-  return { tasks: kept, agreed, withoutAnswer: asked - kept.length, spentUsd, stopped };
+  return { tasks: kept, agreed, withoutAnswer: asked - failed - kept.length, failed, spentUsd, stopped };
 }
 
 /** Turn recorded traffic into a tasks file, so the next benchmark is on your own prompts. */
@@ -168,12 +179,13 @@ export async function collect(flags: Flags, positionals: string[]): Promise<numb
     if (problem) throw new UsageError(`${reference} ${problem}.`);
   }
   const { records, days } = await load(flags);
-  const { tasks: found, labels, skipped } = collectTasks(records, limit != null ? { limit } : {});
+  const collected = collectTasks(records, limit != null ? { limit } : {});
+  const { tasks: found, skipped } = collected;
   let answers: ReferenceAnswers | null = null;
   if (found.length && reference) {
     await checkNewFile(file);
     console.error(`Asking ${reference} for the answer to ${found.length} prompt${found.length === 1 ? "" : "s"}.`);
-    answers = await answerWith(reference, found, labels, maxSpend);
+    answers = await answerWith(reference, collected, maxSpend);
   }
   const tasks = answers?.tasks ?? found;
   // Real prompts, so only for the user's own eyes.
@@ -188,7 +200,7 @@ export async function collect(flags: Flags, positionals: string[]): Promise<numb
       tasks: tasks.length,
       kinds: kinds.map((kind) => ({ kind, tasks: tasks.filter((t) => t.category === kind).length })),
       skipped,
-      reference: answers && { target: reference, agreed: answers.agreed, withoutAnswer: answers.withoutAnswer, spentUsd: answers.spentUsd, stopped: answers.stopped },
+      reference: answers && { target: reference, agreed: answers.agreed, withoutAnswer: answers.withoutAnswer, failed: answers.failed, spentUsd: answers.spentUsd, stopped: answers.stopped },
     };
     console.log(JSON.stringify(summary, null, 2));
     return code;
@@ -200,9 +212,10 @@ export async function collect(flags: Flags, positionals: string[]): Promise<numb
   const lines: string[] = [];
   if (answers) {
     if (tasks.length) lines.push(`${reference} gave the same answer your app got on ${answers.agreed} of ${tasks.length} (cost ${usd(answers.spentUsd)}).`);
+    if (answers.failed) lines.push(`${answers.failed} left out: the call to ${reference} failed.`);
     if (answers.withoutAnswer) lines.push(`${answers.withoutAnswer} left out: ${reference} gave no answer that can be checked.`);
     if (answers.stopped === "max-spend") lines.push(`Stopped at the --max-spend limit of ${usd(maxSpend)}.`);
-    if (answers.stopped === "interrupted") lines.push(`Stopped by Ctrl-C after ${tasks.length + answers.withoutAnswer} of ${found.length} prompts.`);
+    if (answers.stopped === "interrupted") lines.push(`Stopped by Ctrl-C after ${tasks.length + answers.withoutAnswer + answers.failed} of ${found.length} prompts.`);
   }
   if (skipped.length) lines.push("Left out:", ...skipped.map((s) => `  ${s.count}  ${s.reason}`));
   if (!tasks.length) {

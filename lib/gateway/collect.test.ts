@@ -282,6 +282,24 @@ describe("collectTasks", () => {
     expect(scores(tasks, "Capital of France?", ["Paris, France"])).toEqual([1]);
   });
 
+  it("does not accept another of the answers a prompt offers, however rare it is in the log", () => {
+    const asks = (question: string, reply: string, i = 0) => record(`${question} Item ${i}`, reply);
+    const contract = "Is this contract compliant or not compliant?";
+    const poll = "Answer Yes, No or No opinion.";
+    const level = 'Reply with "low", "high" or "very high".';
+    const { tasks } = collectTasks([asks(contract, "Compliant"), asks("Say compliant/non-compliant.", "Compliant"), asks(poll, "No"), asks(poll, "No opinion", 1), asks(level, "High"), asks(level, "Very high", 1)]);
+    expect(scores(tasks, `${contract} Item 0`, ["compliant", "Not compliant"])).toEqual([1, 0]);
+    expect(scores(tasks, "Say compliant/non-compliant. Item 0", ["compliant", "Non-compliant"])).toEqual([1, 0]);
+    expect(scores(tasks, `${poll} Item 0`, ["No", "No opinion"])).toEqual([1, 0]);
+    expect(scores(tasks, `${level} Item 0`, ["high", "very high"])).toEqual([1, 0]);
+  });
+
+  it("still accepts a longer wording that the prompt has in passing", () => {
+    const question = "Is this a high priority ticket? High or low.";
+    const { tasks } = collectTasks([record(question, "High"), record("Another ticket", "High priority", { servedModel: "b" })]);
+    expect(scores(tasks, question, ["High", "High priority"])).toEqual([1, 1]);
+  });
+
   it("tells labels apart that only the log shows, for answers from somewhere else", () => {
     const { labels } = collectTasks([record("mail 1", "not spam"), record("mail 2", "spam")], { limit: 1 });
     expect(labels.map((l) => l.expected)).toEqual(["spam", "not spam"]);

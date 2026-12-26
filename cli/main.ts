@@ -372,32 +372,34 @@ async function routers(flags: Flags): Promise<number> {
   const statuses = providerStatuses();
   const state = (p: (typeof statuses)[number]) =>
     p.simulated ? "offline practice router" : p.configured ? `ready (${p.keySource})` : `needs ${[!p.keyHint && p.keyEnvs[0], !p.effectiveBaseUrl && p.baseUrlEnv].filter(Boolean).join(" and ")}`;
-  if (flags.json && !flags.test) {
-    console.log(JSON.stringify(statuses.map((p) => ({ id: p.id, name: p.name, configured: p.configured, simulated: Boolean(p.simulated), defaultModel: p.defaultModel })), null, 2));
-    return 0;
-  }
-  console.log(textTable(["Id", "Router", "Status", "Default model"], statuses.map((p) => [p.id, p.name, state(p), p.defaultModel || "(set a model)"])));
-  if (!flags.test) return 0;
-
-  const ready = statuses.filter((p) => p.configured && !p.simulated);
-  if (!ready.length) {
-    console.log("\nNo router has a key to test. Add keys to .env.local.");
-    return 0;
-  }
-  console.log("\nSending one short prompt to each router with a key:");
+  // With --json, the only thing on stdout is the JSON.
+  const say = (text: string) => void (flags.json || console.log(text));
+  const ready = flags.test ? statuses.filter((p) => p.configured && !p.simulated) : [];
+  say(textTable(["Id", "Router", "Status", "Default model"], statuses.map((p) => [p.id, p.name, state(p), p.defaultModel || "(set a model)"])));
+  if (flags.test) say(ready.length ? "\nSending one short prompt to each router with a key:" : "\nNo router has a key to test. Add keys to .env.local.");
   const results = await Promise.all(
     ready.map(async (p) => ({
       p,
       r: await callChat({ providerId: p.id, messages: [{ role: "user", content: "Reply with the single word OK." }], maxTokens: 32, temperature: 0 }),
     })),
   );
+  if (flags.json) {
+    const tested = new Map(results.map(({ p, r }) => [p.id, { ok: r.ok, servedModel: r.servedModel, latencyMs: r.latencyMs, error: r.error }]));
+    const row = (p: (typeof statuses)[number]) => ({ id: p.id, name: p.name, configured: p.configured, simulated: Boolean(p.simulated), defaultModel: p.defaultModel, ...(flags.test ? { test: tested.get(p.id) ?? null } : {}) });
+    console.log(JSON.stringify(statuses.map(row), null, 2));
+  }
   for (const { p, r } of results) {
-    console.log(r.ok ? `  ${p.name}: ok, answered by ${r.servedModel ?? "an unnamed model"} in ${ms(r.latencyMs)}` : `  ${p.name}: failed, ${r.error}`);
+    say(r.ok ? `  ${p.name}: ok, answered by ${r.servedModel ?? "an unnamed model"} in ${ms(r.latencyMs)}` : `  ${p.name}: failed, ${r.error}`);
   }
   return results.every((x) => x.r.ok) ? 0 : 1;
 }
 
-function suites(): number {
+function suites(flags: Flags): number {
+  if (flags.json) {
+    const hard = (s: (typeof SUITES)[number]) => s.tasks.filter((t) => t.difficulty >= HARD_MIN_DIFFICULTY).length;
+    console.log(JSON.stringify(SUITES.map((s) => ({ id: s.id, name: s.name, tasks: s.tasks.length, hard: hard(s), optional: Boolean(s.optional), description: s.description })), null, 2));
+    return 0;
+  }
   console.log(
     textTable(
       ["Id", "Tasks", "Hard", "", "What it tests"],
@@ -484,7 +486,7 @@ export async function main(argv: string[]): Promise<number> {
       case "routers":
         return await routers(flags);
       case "suites":
-        return suites();
+        return suites(flags);
       case "runs":
         return await runs(flags);
       default:

@@ -156,7 +156,7 @@ The kind is the `category` you give your tasks, or the task set for the built-in
 
 With a file from `learn`, the kind is recognised from the prompt on your machine by word statistics, which adds under a millisecond and calls no model. In a handwritten file without a classifier, your app names the kind.
 
-Running `learn` again replaces the routes it wrote before. When they are different, for instance because you edited them, the old file is kept as `tejrouter.routes.json.bak`. A file that `learn` did not write is never replaced: name another one with `--out`.
+Running `learn` again replaces the routes it wrote before. When they are different, for instance because you edited them, the old file is kept as `tejrouter.routes.json.bak` (then `.bak.2` and so on). A file that `learn` did not write is never replaced: name another one with `--out`.
 
 ### 2. Serve them
 
@@ -190,7 +190,7 @@ Streaming, tools, images and every other parameter are passed on as they came. R
 
 You can also serve without a benchmark. `serve --routers openrouter,requesty` sends everything to the first and fails over to the second. In a routes file, a router without a key is skipped, and a kind of task with none left goes to the default route; `serve` says so when it starts.
 
-**When a router fails.** A network error, a timeout, a rate limit, or any error status except 400 and 422 moves the request to the next router or model of the route. A 400 or 422 about the model or the context length does too, because the route chose the model. Any other 400 or 422 means the request itself is wrong, so it goes back to your app unchanged. Moving on happens before the first token reaches your app, streams included. A stream that breaks after it started ends with an error, because your app already has part of the reply.
+**When a router fails.** A network error, a timeout, a rate limit, or any error status except 400 and 422 moves the request to the next router or model of the route. A 400 or 422 about the model, the context length, or the key or credits of the router does too, because your app chose none of them. Any other 400 or 422 means the request itself is wrong or was refused for its content, so it goes back to your app unchanged. Moving on happens before the first token reaches your app, streams included. A stream that breaks after it started ends with an error, because your app already has part of the reply.
 
 A timeout is no first token within `--timeout` seconds (120 by default, 300 at most), or a gap this long later in the stream. Without streaming, the whole reply has to arrive within that time. A router or model that is rate limited is tried last for as long as it asks, up to a minute, and one that failed three times in a row is tried last for 30 seconds.
 
@@ -204,7 +204,7 @@ npm run cli -- route "What is 17% of 2340?"
 
 ### 3. See what it cost
 
-Each request is logged to `data/traffic/` with its kind, the router and model it went to, time, tokens and cost. Prompts and replies are left out unless you start `serve` with `--record`. Without it, errors are also logged without text from the prompt.
+Each request is logged to `data/traffic/` with its kind, the router and model it went to, time, tokens and cost. Prompts and replies are left out unless you start `serve` with `--record`. Without it, an error message that repeats part of the prompt (about a dozen letters in a row, or a short prompt as a whole) is left out too.
 
 ```bash
 npm run cli -- usage
@@ -240,7 +240,7 @@ npm run bench -- --routers openrouter=openai/gpt-4o-mini,openrouter=anthropic/cl
 npm run cli -- learn
 ```
 
-`collect` keeps the prompts whose reply can be checked without a judge (a number, a few words, a JSON object) and says why it left out the others. With `--reference`, a strong model writes the expected answers; without it they are the replies your app got, which favours the model that gave them. Read the file before you trust a score based on it. When you correct an answer that has a `grader` next to it, remove or change the grader too, because it was made from the old answer. Ctrl-C stops asking the strong model and keeps the answers it has given.
+`collect` keeps the prompts whose reply can be checked without a judge (a number, a few words, a JSON object) and says why it left out the others. With `--reference`, a strong model writes the expected answers, in the wording of your app where that is shorter and means the same; without it they are the replies your app got, which favours the model that gave them. Read the file before you trust a score based on it. When you correct an answer that has a `grader` next to it, remove or change the grader too, because it was made from the old answer. Ctrl-C stops asking the strong model and keeps the answers it has given.
 
 ### Check the routes on new prompts
 
@@ -321,7 +321,7 @@ Options for routing:
 | `--reference router=model` | `usage`, `collect` | Compare with this model's list price, or let it write the expected answers |
 | `--limit n` | `collect` | Tasks to keep (default 50) |
 | `--out file` | `learn`, `collect` | Where to write the routes (default `tejrouter.routes.json`) or the tasks (default `traffic.jsonl`) |
-| `--json` | `learn`, `route`, `usage`, `collect` | Print the result as JSON |
+| `--json` | `learn`, `route`, `usage`, `collect`, `suites`, `routers` | Print the result as JSON |
 
 `failures` lists first the tasks the other routers got right, which is where a router is losing to its competitors rather than to a hard prompt:
 
@@ -480,7 +480,7 @@ Formulas, assumptions and references are in [`docs/METHODOLOGY.md`](docs/METHODO
 
 **The command line** reads keys from `.env.local` or the environment and sends them only to the router they belong to. Runs are saved under `data/runs/` in the directory you run it in (set `TEJROUTER_RUNS_DIR` to move them); a saved run holds replies and, for your own tasks, the prompts, never keys. Code tasks are graded in a `node:vm` context with no access to `process` or `require`.
 
-**`tejrouter serve`** spends credits on your keys, so it listens on this machine only and turns away requests that a web page could send (a foreign `Origin` or `Host`, or a body that is not JSON). To listen on another address, set `TEJROUTER_SERVE_KEY`; callers then send it as their API key. The traffic log in `data/traffic/` (set `TEJROUTER_TRAFFIC_DIR` to move it) is readable by your user only and ignored by git. It holds prompts and replies only with `--record`; without it, errors are logged without text from the prompt.
+**`tejrouter serve`** spends credits on your keys, so it listens on this machine only and turns away requests that a web page could send (a foreign `Origin` or `Host`, or a body that is not JSON). To listen on another address, set `TEJROUTER_SERVE_KEY`; callers then send it as their API key. The traffic log in `data/traffic/` (set `TEJROUTER_TRAFFIC_DIR` to move it) is readable by your user only and ignored by git. It holds prompts and replies only with `--record`; without it, an error message that repeats part of the prompt is left out as well.
 
 **Files with your prompts in them.** A routes file learned from your tasks holds words from their prompts, a `collect` file holds whole prompts, and a saved run on your own tasks holds up to 4,000 characters of each: the start and the end of a longer one. Check them before you commit or share them.
 
