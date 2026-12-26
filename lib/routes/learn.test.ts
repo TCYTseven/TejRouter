@@ -242,6 +242,23 @@ describe("learnRoutes", () => {
     const { report } = learnRoutes(fakeRun(arms, { n: 60, kinds: ["support", "sql"] }), { prefer: "speed" });
     expect(report.strategy).toBe("single");
     expect(report.verdict.join(" ")).toContain("about as long");
+    // Nor when another model is slow on every call, or when there are few calls.
+    const withSlow = [...arms, { target: "ramp=thinks", p: () => 1, latencyMs: 20_000 }];
+    for (const [some, n] of [[withSlow, 60], [withSlow, 90], [arms, 10], [arms, 20]] as const) {
+      const r = learnRoutes(fakeRun([...some], { n, kinds: ["support", "sql"] }), { prefer: "speed" }).report;
+      expect([n, r.strategy]).toEqual([n, "single"]);
+    }
+  });
+
+  it("does not split for a time saving that may be chance", () => {
+    // Each is a little faster on one kind. What saves time on average is that two slow calls more hit one of them than the other.
+    const arms: FakeArm[] = [
+      { target: "openrouter=a", p: () => 1, latencyMs: (kind, i) => ([0, 2, 4, 6].includes(i) ? 20_000 : kind === "sql" ? 990 : 1000) },
+      { target: "requesty=b", p: () => 1, latencyMs: (kind, i) => ([1, 3, 5, 7, 8, 10].includes(i) ? 20_000 : kind === "sql" ? 1000 : 991) },
+    ];
+    const { report } = learnRoutes(fakeRun(arms, { n: 40, kinds: ["support", "sql"] }), { prefer: "speed" });
+    expect(report.strategy).toBe("single");
+    expect(report.verdict.at(-1)).toMatch(/^Routing by kind of task looks promising, but 40 tasks are too few to be sure that it saves time: /);
   });
 
   it("does not present the change in mean time as following from the typical times", () => {
@@ -598,7 +615,7 @@ describe("learnRoutes on benchmark runs", () => {
       expect(routes.default.to).toBe("sim-oracle=sim/large");
       expect(learnRoutes(run, { maxLoss: 0.3 }).routes.default.to).toBe("sim-greedy=sim/small");
     }
-  });
+  }, 30_000);
 
   it("estimates close to what the routes score on tasks they never saw", () => {
     // Known accuracies on the real prompts of the built-in tasks: learn on two thirds, score on the rest.
@@ -641,7 +658,7 @@ describe("learnRoutes on benchmark runs", () => {
     expect(Math.max(...gaps.map(Math.abs))).toBeLessThan(0.08);
     expect(mean(costs)).toBeGreaterThan(0.85);
     expect(mean(costs)).toBeLessThan(1.15);
-  });
+  }, 30_000);
 
   it("learns from a saved run on your own tasks without the file they came from", async () => {
     const lines = Array.from({ length: 24 }, (_, i) =>

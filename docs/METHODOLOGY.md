@@ -962,7 +962,7 @@ For arm `a` and task `t`, over repetitions: the mean score (Section 2.1, so a fa
 
 A task's **kind** is its category for your own tasks and its task set for the built-in ones. The `hard` and `rephrase` sets mix kinds, so their tasks are sorted under the ordinary ones by category.
 
-Over a set of tasks, accuracy and cost are means. The time shown is the median latency over all tasks and repetitions, as in the typical response time of the report. How much time routing by kind saves is measured on the mean latency per task (the mean over its repetitions) instead: the median of a mix of a fast and a slow arm jumps from one to the other around the point where each gets half of the tasks. In that mean, a call counts for at most the 95th percentile of all successful calls in the run, so that a single call that took a minute does not decide which arm is faster. A cost is null when no call of an arm reported one, and the cost of a mix of arms is null when any of them has a null cost.
+Over a set of tasks, accuracy and cost are means. The time shown is the median latency over all tasks and repetitions, as in the typical response time of the report. How much time routing by kind saves is measured on the mean latency per task (the mean over its repetitions) instead: the median of a mix of a fast and a slow arm jumps from one to the other around the point where each gets half of the tasks. In that mean, a call counts for at most the 95th percentile of the successful calls of its arm, and never for more than the second slowest of them, so that a single call that took a minute does not decide which arm is faster. A cost is null when no call of an arm reported one, and the cost of a mix of arms is null when any of them has a null cost.
 
 ### 30.2 The rule
 
@@ -1004,12 +1004,12 @@ The difference in accuracy with a single arm is the mean over tasks of the paire
 
 Let `alone` be the arm the rule picks for all tasks. The routes split by kind only when the rule picks another arm for at least one kind and, on held-out tasks, one of these holds:
 
-- routing by kind is within `maxLoss` of the most accurate single arm, the bootstrap puts it above that limit in at least 80% of resamples, and it costs at least 10% less than `alone` (with a preference for speed: its mean latency per task, with slow calls capped as in 30.1, is at least 10% lower);
+- routing by kind is within `maxLoss` of the most accurate single arm, the bootstrap puts it above that limit in at least 80% of resamples, and it costs at least 10% less than `alone` (with a preference for speed: its mean latency per task, with slow calls capped as in 30.1, is at least 10% lower, and a 90% bootstrap interval of the paired difference in time lies below 0);
 - routing by kind is more accurate than `alone`, the interval of the difference is above 0, and accuracy is the preference or the gain is larger than `maxLoss`.
 
 With a preference for cost, the first condition cannot hold when `alone` is free, because there is nothing to save, or when the cost of `alone` or of an arm that was sent tasks is unknown.
 
-Otherwise the file has one route, `alone`, and the verdict says why: splitting did not pay off, it was not tried because no kind has enough tasks, a missing cost makes it impossible to tell, or there are too few tasks to be sure (when only the 80% is missing). The final routes and classifier are learned from all tasks.
+Otherwise the file has one route, `alone`, and the verdict says why: splitting did not pay off, it was not tried because no kind has enough tasks, a missing cost makes it impossible to tell, or there are too few tasks to be sure (when only the 80%, or the interval for the time, is missing). The final routes and classifier are learned from all tasks.
 
 **How well this works.** Checked on simulated runs where the true accuracy of every arm on every kind is known.
 
@@ -1024,6 +1024,8 @@ Otherwise the file has one route, `alone`, and the verdict says why: splitting d
 | It is 5, 10 or 20 points worse on every kind (3 cases) | 5% to 17% of runs | 2.6 to 8.6 points | 54 of 90 |
 
 The last row is the weak spot. The same held-out tasks decide whether to split and score the result, so a split that was only luck also looks better than it is, and its interval is too narrow. In 53 of those 900 runs the routes split and really lost more than the 2 points allowed, by 2 to 7 points on average depending on the case. Without the 80% condition it was 141 of 900. A preference for accuracy is safer, because it needs an interval above 0: with three equal arms and 12 to 200 tasks it claimed a gain in at most 1% of runs.
+
+*A preference for speed*, on made-up runs of three kinds (12 to 200 tasks, 200 runs per case and size, latencies that vary with the task and from call to call): two arms that are equally fast split in at most 6% of runs, also when one call in 50 took a minute, and in up to 9% when 7% of all calls took 20 seconds. A real saving of 20% was found in 58% of runs with 12 tasks, 95% with 40 and all with 200.
 
 The way to be sure is a new run: serve the routes and benchmark them as one more router on prompts they were not learned from.
 

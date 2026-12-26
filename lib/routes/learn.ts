@@ -2,7 +2,7 @@ import { getTask } from "@/lib/bench/suites";
 import type { BenchArm, BenchRun } from "@/lib/bench/types";
 import { formatMs, formatPercent, formatUsd } from "@/lib/client/format";
 import { getProviderSpec } from "@/lib/providers/registry";
-import { deriveSeed, mean, median, pairedBootstrapMeanDiff, quantile } from "@/lib/stats";
+import { deriveSeed, mean, median, pairedBootstrapMeanDiff } from "@/lib/stats";
 import { ClassifierTrainer, classify, promptFolds } from "./classify";
 import { formatTarget } from "./targets";
 import { kindOf, promptText } from "./text";
@@ -32,7 +32,7 @@ const FEW_TASKS = 50;
 const DEFAULT_MAX_LOSS = 0.02;
 /** Splitting by kind has to be at least this much cheaper or faster than one target for everything. */
 const MIN_SAVING = 0.1;
-/** Calls slower than this share of all calls count as if they had taken that long. */
+/** Calls of an arm that are slower than this share of its calls count as if they had taken that long. */
 const SLOW_CALLS = 0.95;
 /** How sure it has to be that the accuracy given up for that stays within the limit. */
 const SURE = 0.8;
@@ -227,9 +227,6 @@ function measure(outcomes: Outcome[]): StrategyResult {
   };
 }
 
-/** The mean over tasks. A call counts for `cap` at most, or a single one that took a minute would decide which is faster. */
-const meanTime = (outcomes: Outcome[], cap: number) => orNull(outcomes.filter((o) => o.latencies.length).map((o) => mean(o.latencies.map((ms) => Math.min(ms, cap)))), mean);
-
 /** The most accurate one, and `chosen` when it is just as accurate, so that it is not compared with its equal. */
 function mostAccurate(options: Candidate[], chosen: number): number {
   const top = choose(options, "accuracy", 0);
@@ -336,6 +333,8 @@ interface Trial {
    * mix jumps from one target's to the other's, so it does not say how much time is saved.
    */
   ratio: number | null;
+  /** With a preference for speed: chance is an unlikely reason for the time saved. */
+  quicker: boolean;
   /** The arms without a known cost among the one for everything and those that were sent tasks. */
   unpriced: number[];
   overAlone: Interval;
@@ -344,14 +343,35 @@ interface Trial {
   atLeast: number;
 }
 
+/** The time that sending each task to its own arm takes, as a share of what `alone` takes, over the tasks both answered. */
+function timeSaved(rows: TaskRow[], sent: number[], alone: number, seed: number): { ratio: number | null; sure: boolean } {
+  const caps = rows[0].outcomes.map((_, arm) => slowest(rows.flatMap((r) => r.outcomes[arm].latencies)));
+  const time = (row: TaskRow, arm: number) => mean(row.outcomes[arm].latencies.map((ms) => Math.min(ms, caps[arm])));
+  const timed = rows.map((row, i) => ({ row, arm: sent[i] })).filter(({ row, arm }) => row.outcomes[arm].latencies.length && row.outcomes[alone].latencies.length);
+  if (!timed.length) return { ratio: null, sure: false };
+  const [split, single] = [timed.map(({ row, arm }) => time(row, arm)), timed.map(({ row }) => time(row, alone))];
+  // The upper end of an interval that leaves out 5% on each side.
+  const { hi } = pairedBootstrapMeanDiff(split, single, { iterations: 2000, alpha: 0.1, seed: deriveSeed(seed, "learn-time") });
+  return { ratio: ratioOf(mean(split), mean(single)), sure: hi < 0 };
+}
+
+/**
+ * The longest that a call of an arm counts for: the 95th percentile of its own calls, and never the slowest of
+ * them, so that one that hung does not decide which arm is faster.
+ */
+function slowest(latencies: number[]): number {
+  const n = latencies.length;
+  return [...latencies].sort((a, b) => a - b)[Math.max(0, Math.min(Math.ceil(SLOW_CALLS * n) - 1, n - 2))];
+}
+
 function tryByKind(rows: TaskRow[], routable: Set<string>, overall: Evidence[], alone: number, best: number, prefer: Prefer, maxLoss: number, seed: number): Trial {
   const { sent, recognised } = holdOut(rows, routable, overall.length, prefer, maxLoss, seed);
   const outcomes = rows.map((r, i) => r.outcomes[sent[i]]);
   const result = measure(outcomes);
   // Averaging only the known costs would make a mix look cheap because one of its targets hides its price.
   if (sent.some((a) => overall[a].costUsd === null)) result.costUsd = null;
-  const slow = quantile(rows.flatMap((r) => r.outcomes.flatMap((o) => o.latencies)), SLOW_CALLS);
-  const ratio = prefer === "speed" ? ratioOf(meanTime(outcomes, slow), meanTime(rows.map((r) => r.outcomes[alone]), slow)) : ratioOf(result.costUsd, overall[alone].costUsd);
+  const time = prefer === "speed" ? timeSaved(rows, sent, alone, seed) : null;
+  const ratio = time ? time.ratio : ratioOf(result.costUsd, overall[alone].costUsd);
   const over = (arm: number, alpha = 0.05): Interval => {
     const d = pairedBootstrapMeanDiff(
       outcomes.map((o) => o.score),
@@ -362,20 +382,20 @@ function tryByKind(rows: TaskRow[], routable: Set<string>, overall: Evidence[], 
   };
   // The lower end of an interval that leaves out 20% on each side is what 80% confidence is about.
   const unpriced = [...new Set([alone, ...sent])].filter((a) => overall[a].costUsd === null);
-  return { result, recognised, ratio, unpriced, overAlone: over(alone), overBest: over(best), atLeast: over(best, 2 * (1 - SURE)).lo };
+  return { result, recognised, ratio, quicker: time?.sure ?? true, unpriced, overAlone: over(alone), overBest: over(best), atLeast: over(best, 2 * (1 - SURE)).lo };
 }
 
 /**
  * Whether splitting by kind beats `alone`, the one target the rule would otherwise pick for everything.
  * It has to be worth the extra moving parts: clearly cheaper or faster with the loss of accuracy very
- * likely within the limit ("unsure" when only that last part fails), or so much more accurate that
- * chance does not explain it.
+ * likely within the limit, and a saving in time that is not chance ("unsure" when only one of these last
+ * two is missing), or so much more accurate that chance does not explain it.
  */
-function paysOff({ result: byKind, ratio, overAlone, atLeast }: Trial, alone: StrategyResult, bestAccuracy: number, prefer: Prefer, maxLoss: number): "yes" | "no" | "unsure" {
+function paysOff({ result: byKind, ratio, quicker, overAlone, atLeast }: Trial, alone: StrategyResult, bestAccuracy: number, prefer: Prefer, maxLoss: number): "yes" | "no" | "unsure" {
   if (overAlone.lo > 0 && (prefer === "accuracy" || byKind.accuracy > alone.accuracy + maxLoss)) return "yes";
   if (prefer === "accuracy" || byKind.accuracy < bestAccuracy - maxLoss - 1e-9) return "no";
   if (ratio === null || ratio > 1 - MIN_SAVING + 1e-9) return "no";
-  return atLeast >= -maxLoss - 1e-9 ? "yes" : "unsure";
+  return atLeast >= -maxLoss - 1e-9 && quicker ? "yes" : "unsure";
 }
 
 // ---------------------------------------------------------------------------
@@ -615,7 +635,8 @@ function singleVerdict({ tasks, trial, unsure, everywhere, kinds, unpriced, alon
   }
   const change = savingOf(trial, prefer, "s");
   if (unsure) {
-    return [...out, `Routing by kind of task looks promising, but ${tasks} tasks are too few to be sure it stays within ${points(maxLoss)} of ${best.label}: ${got}${change ? `, which ${change}` : ""}. Learn again from a run with more tasks to find out.`];
+    const what = trial.atLeast < -maxLoss - 1e-9 ? `it stays within ${points(maxLoss)} of ${best.label}` : "that it saves time";
+    return [...out, `Routing by kind of task looks promising, but ${tasks} tasks are too few to be sure ${what}: ${got}${change ? `, which ${change}` : ""}. Learn again from a run with more tasks to find out.`];
   }
   return failed(change && `which ${/ less\b/.test(change) ? change.replace(" ", " only ") : change}`);
 }
