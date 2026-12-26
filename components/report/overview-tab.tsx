@@ -4,13 +4,15 @@ import { Fragment, useMemo, type ReactNode } from "react";
 import { DirectLabel, Dot, Legend, LineChart, TipNote, TipRow, TipTitle, XYChart, logDomain, niceDomain, textWidth, type LineSeries, type XYContext } from "@/components/charts";
 import type { CostQualityPoint } from "@/lib/analysis/types";
 import { levelPct, ms, pct, usd } from "./format";
+import { RoutesPanel } from "./routes-panel";
 import { METHOD, Panel, useReportCtx } from "./section";
 import { fin, savingText } from "./verdicts";
 
-/** Overview: the two trade-offs a buyer weighs after accuracy: price and speed. */
+/** Overview: what to do with the result, then the two trade-offs behind it: price and speed. */
 export function OverviewTab() {
   return (
     <div className="flex flex-col gap-6">
+      <RoutesPanel />
       <CostAccuracy />
       <ResponseTime />
     </div>

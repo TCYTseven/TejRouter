@@ -13,7 +13,7 @@ import type { ProviderStatus } from "@/lib/types";
 
 const TITLE = "TejRouter: find out which LLM router is actually better";
 const DESCRIPTION =
-  "Send the same prompts to Ramp Router, Enclave Cyberouter, OpenRouter, Requesty, FastLLM, Martian or any OpenAI-compatible endpoint, and see which model each one picked, how fast it answered, what it cost and whether it was right. Runs locally, no account.";
+  "Send the same prompts to Ramp Router, Enclave Cyberouter, OpenRouter, Requesty, FastLLM, Martian or any OpenAI-compatible endpoint, and see which model each one picked, how fast it answered, what it cost and whether it was right. Then serve the result as one local endpoint. Runs locally, no account.";
 
 export const metadata = pageMetadata({
   title: TITLE,
@@ -25,7 +25,14 @@ export const metadata = pageMetadata({
 const STEPS = [
   { title: "Connect your routers", body: "Add API keys to .env.local, or start with the two practice routers that need no keys." },
   { title: "Send the same prompts", body: "Every router gets the same prompt at the same time, either one at a time or as a graded benchmark." },
-  { title: "See which wins and why", body: "Compare the model each router picked, its speed, its cost and how often it got the answer right." },
+  { title: "See which wins, then use it", body: "Compare the model each router picked, its speed, its cost and how often it was right. Then serve the result to your app." },
+];
+
+const NPX = `npx github:${REPO_URL.replace("https://github.com/", "")}`;
+const WORK = [
+  { cmd: `${NPX} bench --tasks prompts.jsonl`, note: "# measure on your own prompts" },
+  { cmd: `${NPX} learn`, note: "# write tejrouter.routes.json" },
+  { cmd: `${NPX} serve`, note: "# http://localhost:4141/v1" },
 ];
 
 const QUICKSTART = [
@@ -34,7 +41,6 @@ const QUICKSTART = [
   { cmd: "cp .env.example .env.local", note: "# optional: add router keys" },
   { cmd: "npm run dev" },
 ];
-const QUICKSTART_TEXT = QUICKSTART.map((l) => l.cmd).join("\n");
 
 function statusLabel(p: ProviderStatus) {
   if (p.simulated) return "Practice router, no key needed";
@@ -62,6 +68,7 @@ export default async function LandingPage() {
       "Graded benchmarks that measure accuracy",
       "Confidence ranges and significance tests on every result",
       "Blind voting leaderboard",
+      "Routes learned from a benchmark, served as a local OpenAI-compatible endpoint with fallbacks",
       "Router Index checks: single models that beat a router, and hindsight baselines at the router's spend",
     ],
   };
@@ -82,7 +89,7 @@ export default async function LandingPage() {
             </Reveal>
             <Reveal as="p" onLoad delay={0.1} className="mt-5 text-lg leading-relaxed text-pretty text-fg-muted">
               TejRouter sends the same prompts to each router and shows you the model it picked, how fast it answered, what it cost and
-              whether it got the answer right.
+              whether it got the answer right. Then it serves the result to your app as one local endpoint.
             </Reveal>
             <Reveal onLoad delay={0.2} className="mt-8 flex flex-wrap gap-3">
               <ButtonLink href="/playground" variant="primary" size="lg">
@@ -151,6 +158,22 @@ export default async function LandingPage() {
           </Reveal>
         </section>
 
+        {/* Learned routes */}
+        <section aria-labelledby="work-title" className="border-t border-border py-12 sm:py-16">
+          <Reveal className="max-w-2xl">
+            <h2 id="work-title" className="text-2xl font-semibold tracking-tight text-fg">
+              Put the result to work
+            </h2>
+            <p className="mt-3 text-[15px] leading-relaxed text-fg-muted">
+              A benchmark run becomes routes: one model for everything, or one per kind of task when that paid off on prompts held back
+              from learning. TejRouter serves them on your machine as an OpenAI-compatible endpoint, so your app only changes its base URL
+              and asks for the model <code className="font-mono text-[13px] text-fg">tejrouter/auto</code>. If a router fails, the next one
+              is tried.
+            </p>
+          </Reveal>
+          <Commands lines={WORK} />
+        </section>
+
         {/* Routers */}
         <section aria-labelledby="routers-title" className="border-t border-border py-12 sm:py-16">
           <h2 id="routers-title" className="text-2xl font-semibold tracking-tight text-fg">
@@ -180,22 +203,27 @@ export default async function LandingPage() {
           <p className="mt-3 text-[15px] text-fg-muted">
             No account. Keys stay on your machine. Open <span className="text-fg">localhost:3000</span> when it starts.
           </p>
-          <Reveal className="relative mt-6 rounded-xl border border-border bg-surface">
-            <CopyButton text={QUICKSTART_TEXT} label="Copy commands" toastTitle="Commands copied" iconOnly className="absolute top-3 right-3 bg-surface" />
-            <pre className="overflow-x-auto py-4 pr-14 pl-5 font-mono text-[13px] leading-7 text-fg">
-              <code>
-                {QUICKSTART.map((l) => (
-                  <span key={l.cmd} className="block">
-                    {l.cmd}
-                    {l.note ? <span className="text-fg-muted">{"   " + l.note}</span> : null}
-                  </span>
-                ))}
-              </code>
-            </pre>
-          </Reveal>
+          <Commands lines={QUICKSTART} />
         </section>
       </main>
       <LandingFooter />
     </>
+  );
+}
+
+/** Terminal commands with their notes; the copy button takes only the commands. */
+function Commands({ lines }: { lines: { cmd: string; note?: string }[] }) {
+  return (
+    <Reveal className="mt-6 flex items-start gap-2 rounded-xl border border-border bg-surface py-3 pr-3 pl-5">
+      {/* Phones wrap long commands and put the note below; wider screens keep one line each. */}
+      <pre className="min-w-0 flex-1 overflow-x-auto py-1 font-mono text-[13px] leading-7 text-fg max-sm:space-y-2 max-sm:leading-6 max-sm:[overflow-wrap:anywhere] max-sm:whitespace-pre-wrap">
+        {lines.map((l) => (
+          <code key={l.cmd} className="block">
+            {l.cmd} {l.note ? <span className="text-fg-muted max-sm:block sm:ml-4">{l.note}</span> : null}
+          </code>
+        ))}
+      </pre>
+      <CopyButton text={lines.map((l) => l.cmd).join("\n")} label="Copy commands" toastTitle="Commands copied" iconOnly />
+    </Reveal>
   );
 }
