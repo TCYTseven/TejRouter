@@ -32,7 +32,7 @@ Then:
 1. Branch from `main` and keep each pull request to one change.
 2. Add or update tests next to the code you touched (`*.test.ts`, Vitest). Statistics, graders and suites all have tests; a new formula or grader needs one.
 3. Attach screenshots for UI changes, in both the light and the dark theme.
-4. Never commit an API key, a `.env*` file or anything under `data/` (saved runs).
+4. Never commit an API key, a `.env*` file, anything under `data/` (saved runs and logged traffic), or a routes or tasks file made from real prompts.
 
 Small fixes can go straight to a pull request. For a new router, a new suite or a change to how a number is computed, open an issue first so the approach can be agreed before you write it.
 
@@ -42,6 +42,8 @@ Small fixes can go straight to a pull request. For a new router, a new suite or 
 cli/             the tejrouter command: arguments, the summary and checks, text and Markdown output
 lib/providers/   router registry, server-side key lookup, streaming client, practice routers
 lib/bench/       task suites, your own tasks (custom.ts), graders, runner, run storage
+lib/routes/      routes learned from a run: the rule, the held-out test, the prompt classifier, the file format
+lib/gateway/     what tejrouter serve runs: failover, streaming, spend limit, traffic log, usage, collect
 lib/stats/       dependency-free statistics (special functions, tests, bootstrap, ranking)
 lib/analysis/    analyzeRun() -> RunReport, the weighted score, the leaderboard
 lib/client/      browser-only code: saved keys, in-tab benchmarks, the relay fallback
@@ -66,6 +68,10 @@ Suites live in [`lib/bench/suites/`](lib/bench/suites) and are listed in `suites
 ## The command line
 
 `cli/` only parses arguments and prints: the run, the grading and every number come from `lib/`, the same code the dashboard uses. `npm run cli -- <command>` builds and runs it. Output follows the copy rules below, progress goes to stderr so stdout can be piped, and a change to an option or to the `--json` shape updates the README in the same pull request.
+
+## The gateway
+
+`lib/gateway/gateway.ts` takes a web-standard `Request` and returns a `Response`; `http.ts` puts it on a port. Two rules hold it together: a failed target leaves no trace in what the caller receives, and the server only answers callers that could not be a web page. Tests run against a scripted router on a real port ([`test/upstream.ts`](test/upstream.ts)), so a change to failover or streaming comes with a test there.
 
 ## Statistics and the report
 

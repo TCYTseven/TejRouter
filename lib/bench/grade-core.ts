@@ -290,7 +290,8 @@ function gradeContains(spec: Extract<GraderSpec, { kind: "contains" }>, text: st
     else failures.push(`contains forbidden ${bad.map((a) => `"${a}"`).join(", ")}`);
   }
   if (total === 0) return result(0, null, "grader misconfigured: no checks");
-  return result(passed / total, line != null ? cleanAnswer(line) : null, failures.join("; ") || "all checks passed");
+  const score = spec.strict ? Number(passed === total) : passed / total;
+  return result(score, line != null ? cleanAnswer(line) : null, failures.join("; ") || "all checks passed");
 }
 
 // ---------------------------------------------------------------------------

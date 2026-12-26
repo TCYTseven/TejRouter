@@ -20,4 +20,15 @@ jobs:
       - run: npm test
       # The command line tool end to end, on the offline practice routers.
       - run: npm run bench -- --max-tasks 3 --seed 1 --fail-under 50
+      - run: npm run cli -- learn
+      - name: Serve the learned routes and ask for one completion
+        run: |
+          node dist/tejrouter.mjs serve --port 4141 &
+          server=$!
+          curl --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:4141/health
+          curl --silent --show-error --fail http://127.0.0.1:4141/v1/chat/completions -H "content-type: application/json" \
+            -d '{"model": "tejrouter/auto", "messages": [{"role": "user", "content": "What is 17% of 2340?"}]}'
+          kill "$server"
+          wait "$server"
+          node dist/tejrouter.mjs usage
       - run: npm run build

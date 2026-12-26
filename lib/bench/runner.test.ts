@@ -317,6 +317,10 @@ describe("retries", () => {
     expect(retryAfterMs({ "x-ratelimit-reset-requests": "1m30s" })).toBe(90_000);
     expect(retryAfterMs({ "x-ratelimit-reset-tokens": "250ms" })).toBe(250);
     expect(retryAfterMs({ "retry-after": new Date(Date.now() + 5000).toUTCString() })).toBeGreaterThan(3000);
+    // A time instead of a wait, in seconds or in milliseconds.
+    expect(retryAfterMs({ "x-ratelimit-reset": "1700000030" }, 1_700_000_000_000)).toBe(30_000);
+    expect(retryAfterMs({ "x-ratelimit-reset": "1700000030500" }, 1_700_000_000_000)).toBe(30_500);
+    expect(retryAfterMs({ "x-ratelimit-reset": "1600000000000" }, 1_700_000_000_000)).toBe(0);
     expect(retryAfterMs({})).toBeNull();
     const r = failResult(req, 500, "x");
     expect(backoffMs(1, r, 1000, () => 0.5)).toBe(1000);

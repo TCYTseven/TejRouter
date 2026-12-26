@@ -37,7 +37,8 @@ Notation: formulas are plain text with LaTeX-like symbols. `x̄` is a sample mea
 27. [Advanced analysis](#27-advanced-analysis)
 28. [Numerical methods and validation](#28-numerical-methods-and-validation)
 29. [Assumptions and limitations](#29-assumptions-and-limitations)
-30. [References](#30-references)
+30. [Learned routes](#30-learned-routes)
+31. [References](#31-references)
 
 ---
 
@@ -949,7 +950,88 @@ Model-level checks: Bradley-Terry satisfies its likelihood equations and recover
 
 ---
 
-## 30. References
+## 30. Learned routes
+
+`tejrouter learn` turns a run into routes: which target (a router, or a router with a pinned model) gets which kind of task. This section defines how the routes are chosen, how a prompt's kind is recognised, and how the claim about the result is tested. Implemented in `lib/routes`.
+
+**Fields:** `LearnReport` in `lib/routes/learn.ts`; the file itself is `RoutesFile` in `lib/routes/types.ts`.
+
+### 30.1 What is compared
+
+For arm `a` and task `t`, over repetitions: the mean score (Section 2.1, so a failed call counts as wrong and the accuracy is the one in the report), the mean of the known costs, and the latencies of the calls that succeeded. Only tasks that every arm was sent count. An arm that never answered is left out. A run needs two arms and ten such tasks.
+
+A task's **kind** is its category for your own tasks and its task set for the built-in ones. The `hard` and `rephrase` sets mix kinds, so their tasks are sorted under the ordinary ones by category.
+
+Over a set of tasks, accuracy and cost are means. The time shown is the median latency over all tasks and repetitions, as in the typical response time of the report. How much time routing by kind saves is measured on the mean latency per task (the mean over its repetitions) instead: the median of a mix of a fast and a slow arm jumps from one to the other around the point where each gets half of the tasks. In that mean, a call counts for at most three times the median of its arm on that kind, or the 85th percentile if that is more, and never for more than the second slowest call of the arm. So a few calls that hung do not decide which arm is faster, and the slow calls of a model that is often slow still count. A cost is null when no call of an arm reported one, and the cost of a mix of arms is null when any of them has a null cost.
+
+### 30.2 The rule
+
+One rule makes every choice, given a preference (`cost`, `speed` or `accuracy`) and the accuracy that may be given up for it (`maxLoss`, 2 points by default):
+
+```
+eligible = { a : accuracy(a) ≥ maxₐ accuracy(a) − maxLoss }
+choice   = the cheapest eligible arm        (prefer cost)
+           the fastest eligible arm         (prefer speed)
+           the most accurate arm            (prefer accuracy)
+```
+
+An unknown cost or latency counts as the worst one. Ties go to the more accurate arm, then the cheaper one, then the one listed first.
+
+The rule is applied to all tasks together, which gives the default route, and to each kind that has at least 4 tasks and 2 different prompts. Which kinds have that is decided once, from all tasks. The accuracies of a kind are used as measured. Pulling them toward each arm's overall accuracy was tried and left out: a cheap model that is right on every task of one kind and wrong on the others then loses the kind it is good at, and once the condition in 30.5 is in place it prevents very few lucky choices.
+
+Each route also lists up to two fallbacks: arms on another router first, then the most accurate ones on that kind.
+
+### 30.3 Recognising the kind of a prompt
+
+Live requests carry no category, so `serve` has to tell the kind from the text. It uses the system prompt and the last user message, at most 4000 characters, and a nearest-centroid classifier:
+
+- **Features:** words, pairs of adjacent words, and a few about shape (length, share of digits, code, a question mark, many lines). Text without spaces between words, such as Japanese, is read as pairs of characters. The rules the built-in tasks add about how to format the reply are left out, because no real prompt has them.
+- **Weights:** `(1 + ln tf) · ln((N + 1) / (df + ½))`, where `tf` counts the feature in the prompt and `df` the examples that have it. Vectors are scaled to length 1.
+- **Kinds:** the mean vector of the kind's examples, cut to its 100 heaviest features (fewer when there are more than ten kinds) and scaled to length 1. Words that are in more than 20% of the examples are kept as well.
+- **Score:** the cosine similarity of prompt and kind. A word that was not kept adds to the prompt's length, with the weight of the rarest word that was, but to no kind. An unfamiliar prompt is therefore similar to nothing.
+
+A prompt is recognised when its best score is at least `minScore` and leads the second by at least `minLead`. Otherwise it goes to the default route. Both thresholds come from 5-fold cross-validation among the examples, with copies of a prompt in the same fold: the pair that recognises the most prompts while at least 90% of the recognised ones are right. When no pair reaches 90%, the most precise pair that recognises a tenth of the prompts is used. `minScore` is never below the similarity that 95% of prompts have to their second-best kind, unless that would turn away more than 5% of the prompts it gets right.
+
+On the 249 standard built-in tasks, 79% of held-out prompts are recognised and 90% of those are right. Tasks within a built-in set are phrased alike, so prompts from an application are recognised less often: 20 of 64 prompts written to look like application traffic were, 18 of them correctly, and none of the 12 whose kind the built-in tasks do not cover was mistaken for another. Learning from your own prompts is what raises this.
+
+### 30.4 The held-out test
+
+Choosing the best arm per kind and scoring it on the same tasks would flatter it. So the tasks are split into 10 folds that each hold the same share of every kind (one task per fold below 30 tasks; copies of a prompt stay together). For each fold, the classifier, its thresholds and the rule are learned on the other folds, for the same kinds as in the file, so that no route in it goes untested. Every task in the fold is sent where its **text** is classified, and what that arm did on the task in the run is looked up. A prompt taken for the wrong kind is part of the result. These outcomes give the accuracy, cost and time of routing by kind.
+
+The difference in accuracy with a single arm is the mean over tasks of the paired differences, with a 95% percentile bootstrap interval over tasks (Section 6, 2000 resamples). Copies of a prompt count as separate tasks there, so many of them make the interval too narrow.
+
+### 30.5 When the routes split by kind
+
+Let `alone` be the arm the rule picks for all tasks. The routes split by kind only when the rule picks another arm for at least one kind and, on held-out tasks, one of these holds:
+
+- routing by kind is within `maxLoss` of the most accurate single arm, the bootstrap puts it above that limit in at least 80% of resamples, and it costs at least 10% less than `alone` (with a preference for speed: its mean latency per task, with slow calls capped as in 30.1, is at least 10% lower, and a 90% bootstrap interval of the paired difference in time lies below 0);
+- routing by kind is more accurate than `alone`, the interval of the difference is above 0, and accuracy is the preference or the gain is larger than `maxLoss`.
+
+With a preference for cost, the first condition cannot hold when `alone` is free, because there is nothing to save, or when the cost of `alone` or of an arm that was sent tasks is unknown.
+
+Otherwise the file has one route, `alone`, and the verdict says why: splitting did not pay off, it was not tried because no kind has enough tasks, a missing cost makes it impossible to tell, or there are too few tasks to be sure (when only the 80%, or the interval for the time, is missing). The final routes and classifier are learned from all tasks.
+
+**How well this works.** Checked on simulated runs where the true accuracy of every arm on every kind is known.
+
+*On the built-in tasks* (learn on 174, score the routes on the other 75, 20 runs per case), the held-out estimate was on average within 2.0 points of the true accuracy, and off by 1.3 to 2.2 points in a single run. With an arm that was as accurate as a much more expensive one on some kinds, the routes split in 10 of 20 runs, and over all 20 cost 16% less without losing accuracy. When one arm was both the most accurate and the cheapest, or all arms were equal, they never split.
+
+*On made-up tasks of six kinds that are easy to tell apart* (48, 96 and 192 tasks, 100 runs per case and size, preferring cost):
+
+| | Split by kind | Estimate too high by, when split | Interval held the truth, when split |
+|---|---|---|---|
+| The cheap arm is right every time on half the kinds and never on the rest | every run | 0 points | 300 of 300 |
+| It is as good on some kinds and 30 or 55 points worse on the rest (2 cases) | 20% to 59% of runs | 0.6 to 5.6 points | 237 of 256 |
+| It is 5, 10 or 20 points worse on every kind (3 cases) | 5% to 17% of runs | 2.6 to 8.6 points | 54 of 90 |
+
+The last row is the weak spot. The same held-out tasks decide whether to split and score the result, so a split that was only luck also looks better than it is, and its interval is too narrow. In 53 of those 900 runs the routes split and really lost more than the 2 points allowed, by 2 to 7 points on average depending on the case. Without the 80% condition it was 141 of 900. A preference for accuracy is safer, because it needs an interval above 0: with three equal arms and 12 to 200 tasks it claimed a gain in at most 1% of runs.
+
+*A preference for speed*, on made-up runs of three kinds (12 to 200 tasks, 200 runs per case and size, latencies that vary with the task and from call to call): two arms that are equally fast split in at most 8% of runs, also when 2% of all calls took a minute, 7% took 20 seconds or 30% took 14 seconds. When one kind takes six times as long as the others, it is 14% of runs with 12 tasks and 7% with 100. Where one arm is 30% faster on two kinds and takes twice as long on the third, the routes split in 59% of runs with 12 tasks, 97% with 40 and all with 200.
+
+The way to be sure is a new run: serve the routes and benchmark them as one more router on prompts they were not learned from.
+
+---
+
+## 31. References
 
 - Agresti, A., & Coull, B. A. (1998). Approximate is better than "exact" for interval estimation of binomial proportions. *The American Statistician*, 52(2).
 - Benjamini, Y., & Hochberg, Y. (1995). Controlling the false discovery rate. *JRSS B*, 57(1).

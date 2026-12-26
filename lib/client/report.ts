@@ -1,5 +1,8 @@
 import type { AnalyzeOptions, RunReport } from "@/lib/analysis/types";
 import type { BenchRun } from "@/lib/bench/types";
+import type { LearnResult } from "@/lib/routes/learn";
+import type { Prefer } from "@/lib/routes/types";
+import type { WorkerJob } from "./analyze.worker";
 import { loadLocalRun, saveLocalRun } from "./local-runs";
 
 /**
@@ -11,6 +14,8 @@ import { loadLocalRun, saveLocalRun } from "./local-runs";
  *   matched by id, stale requests superseded). If the worker cannot be created or
  *   crashes, falls back to the main thread with a lighter bootstrap (400 resamples)
  *   loaded on demand so the analysis code stays out of the page bundle.
+ * - learnInBrowser: learns routes from a run in the same worker, with the same
+ *   main-thread fallback, and remembers the result per run and preference.
  */
 
 export class RunNotFoundError extends Error {
@@ -59,7 +64,12 @@ export interface AnalysisResult {
 /** Bootstrap resamples used when the worker is unavailable (keeps the UI responsive). */
 export const MAIN_THREAD_BOOTSTRAP = 400;
 
-type Pending = { resolve: (r: AnalysisResult) => void; reject: (e: Error) => void };
+/** A finished job: the analysis or the learned routes, and how long it took. */
+interface Done {
+  value: unknown;
+  ms: number;
+}
+type Pending = { resolve: (r: Done) => void; reject: (e: Error) => void };
 
 let worker: Worker | null = null;
 let workerBroken = false;
@@ -80,12 +90,12 @@ function getWorker(): Worker | null {
     workerBroken = true;
     return null;
   }
-  worker.onmessage = (e: MessageEvent<{ id: number; ok: boolean; report?: RunReport; error?: string; ms?: number }>) => {
+  worker.onmessage = (e: MessageEvent<({ id: number; ok: true } & Done) | { id: number; ok: false; name: string; error: string }>) => {
     const p = pending.get(e.data.id);
     if (!p) return;
     pending.delete(e.data.id);
-    if (e.data.ok && e.data.report) p.resolve({ report: e.data.report, engine: "worker", ms: e.data.ms ?? 0 });
-    else p.reject(new Error(e.data.error || "Analysis failed"));
+    if (e.data.ok) p.resolve(e.data);
+    else p.reject(Object.assign(new Error(e.data.error || "Analysis failed"), { name: e.data.name }));
   };
   worker.onerror = (e) => {
     e.preventDefault?.();
@@ -111,28 +121,64 @@ async function analyzeOnMainThread(run: BenchRun, options: AnalyzeOptions): Prom
   return { report, engine: "main-thread", ms: performance.now() - t0 };
 }
 
-/** Analyze a run off the main thread when possible. */
-export async function analyzeInBrowser(run: BenchRun, options: AnalyzeOptions = {}): Promise<AnalysisResult> {
+/** Run a job in the worker, or `fallback` on the main thread when there is no working worker. */
+async function offMainThread<T>(job: WorkerJob, done: (d: Done) => T, fallback: () => Promise<T>): Promise<T> {
   const w = getWorker();
-  if (!w) return analyzeOnMainThread(run, options);
+  if (!w) return fallback();
   const id = nextId++;
   try {
-    return await new Promise<AnalysisResult>((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      try {
-        w.postMessage({ id, run, options });
-      } catch (err) {
-        pending.delete(id);
-        reject(new WorkerUnavailableError(err instanceof Error ? err.message : String(err)));
-      }
-    });
+    return done(
+      await new Promise<Done>((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        try {
+          w.postMessage({ id, ...job });
+        } catch (err) {
+          pending.delete(id);
+          reject(new WorkerUnavailableError(err instanceof Error ? err.message : String(err)));
+        }
+      }),
+    );
   } catch (err) {
     if (err instanceof WorkerUnavailableError) {
       workerBroken = true;
-      return analyzeOnMainThread(run, options);
+      return fallback();
     }
     throw err;
   }
+}
+
+/** Analyze a run off the main thread when possible. */
+export function analyzeInBrowser(run: BenchRun, options: AnalyzeOptions = {}): Promise<AnalysisResult> {
+  return offMainThread(
+    { task: "analyze", run, options },
+    ({ value, ms }) => ({ report: value as RunReport, engine: "worker", ms }),
+    () => analyzeOnMainThread(run, options),
+  );
+}
+
+const learned = new WeakMap<BenchRun, Map<Prefer, Promise<LearnResult>>>();
+
+/**
+ * Learn routes from a run off the main thread when possible. Rejects with an error named
+ * "LearnError" when the run cannot support any, and its message says what to do about it.
+ */
+export function learnInBrowser(run: BenchRun, prefer: Prefer): Promise<LearnResult> {
+  let byPrefer = learned.get(run);
+  if (!byPrefer) learned.set(run, (byPrefer = new Map()));
+  let result = byPrefer.get(prefer);
+  if (!result) {
+    result = offMainThread(
+      { task: "learn", run, options: { prefer } },
+      ({ value }) => value as LearnResult,
+      async () => {
+        const { learnRoutes } = await import("@/lib/routes/learn");
+        await new Promise((r) => setTimeout(r, 16));
+        return learnRoutes(run, { prefer });
+      },
+    );
+    byPrefer.set(prefer, result);
+  }
+  return result;
 }
 
 /** Save a JSON value as a file download. */

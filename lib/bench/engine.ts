@@ -1,8 +1,9 @@
 import type { CallOptions } from "@/lib/providers/openai";
 import { getProviderSpec } from "@/lib/providers/registry";
+import { promptText } from "@/lib/routes/text";
 import type { ChatRequest, ChatResult } from "@/lib/types";
 import { normalizeArms } from "./arms";
-import { getSuite } from "./suites";
+import { getSuite, getTask } from "./suites";
 import { hash32, rng, shuffle } from "./suites/util";
 import type { AttemptRecord, BenchArm, BenchEvent, BenchRun, BenchRunConfig, BenchSample, BenchSuite, BenchTask, GradeResult } from "./types";
 
@@ -182,8 +183,8 @@ export function retryAfterMs(headers: Record<string, string>, now = Date.now()):
   for (const k of ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens", "x-ratelimit-reset", "ratelimit-reset"]) {
     if (!h[k]) continue;
     const v = h[k].trim();
-    // Epoch seconds (large numbers) vs. delta seconds/durations.
-    if (/^\d{10}$/.test(v)) return Math.max(0, Number(v) * 1000 - now);
+    // Epoch seconds or milliseconds (large numbers) vs. delta seconds/durations.
+    if (/^(\d{10}|\d{13})$/.test(v)) return Math.max(0, Number(v) * (v.length === 10 ? 1000 : 1) - now);
     const d = parseDurationMs(v);
     if (d != null) return d;
   }
@@ -199,7 +200,7 @@ export function backoffMs(attempt: number, result: ChatResult, baseMs: number, r
   return exp * (0.5 + random()); // full jitter around the exponential step
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted || ms <= 0) return resolve();
     const t = setTimeout(done, ms);
@@ -318,7 +319,13 @@ export async function runBenchWith(
     finishedAt: null,
     config: plan.config,
     arms: plan.arms,
-    tasks: plan.tasks.map((t) => ({ id: t.id, suiteId: t.suiteId, category: t.category, difficulty: t.difficulty })),
+    tasks: plan.tasks.map((t) => ({
+      id: t.id,
+      suiteId: t.suiteId,
+      category: t.category,
+      difficulty: t.difficulty,
+      ...(getTask(t.id) === t ? {} : { prompt: promptText(t.messages) }),
+    })),
     samples: [],
   };
   const { samples: _omit, ...head } = run;

@@ -130,6 +130,32 @@ describe("callChatWith on a Responses API router", () => {
   });
 });
 
+describe("callChatWith time limit", () => {
+  const signalFor = async (opts: Parameters<typeof callChatWith>[2]) => {
+    let used: AbortSignal | null | undefined;
+    const t = target((_url, init) => {
+      used = init.signal;
+      return sse([]);
+    });
+    await callChatWith(t, { providerId: "ramp", messages: [{ role: "user", content: "hi" }] }, opts);
+    return used;
+  };
+
+  it("adds one of its own unless told not to", async () => {
+    const { signal } = new AbortController();
+    expect(await signalFor({})).toBeInstanceOf(AbortSignal);
+    expect(await signalFor({ signal })).not.toBe(signal);
+    expect(await signalFor({ signal, timeoutMs: null })).toBe(signal);
+    expect(await signalFor({ timeoutMs: null })).toBeUndefined();
+  });
+
+  it("times out after the limit it was given", async () => {
+    const t = target((_url, init) => new Promise((_resolve, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason))));
+    const r = await callChatWith(t, { providerId: "ramp", messages: [{ role: "user", content: "hi" }] }, { signal: new AbortController().signal, timeoutMs: 20 });
+    expect(r).toMatchObject({ ok: false, error: "Network error: Timed out" });
+  });
+});
+
 describe("callChatWith cost estimate", () => {
   it("prices the model named in a header when the body only echoes the routing alias", async () => {
     const enclave: RouterTarget = {

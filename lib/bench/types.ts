@@ -9,7 +9,8 @@ export type GraderSpec =
   | { kind: "numeric"; tolerance?: number; relative?: boolean }
   | { kind: "choice"; choices: string[] }
   | { kind: "regex"; pattern: string; flags?: string }
-  | { kind: "contains"; all?: string[]; any?: string[]; none?: string[] }
+  /** Each check that passes earns its share of the score. With `strict`, all of them have to pass to earn any. */
+  | { kind: "contains"; all?: string[]; any?: string[]; none?: string[]; strict?: boolean }
   | { kind: "json"; requiredKeys: string[]; expectedValues?: Record<string, unknown> }
   | { kind: "code"; language: "javascript"; functionName: string; tests: { args: unknown[]; expected: unknown }[] }
   | { kind: "constraints"; checks: ConstraintCheck[] };
@@ -109,12 +110,17 @@ export interface AttemptRecord {
   latencyMs: number;
 }
 
-/** Task metadata without prompts, kept with each run. */
+/** What each run keeps about its tasks. */
 export interface BenchTaskMeta {
   id: string;
   suiteId: string;
   category: string;
   difficulty: number;
+  /**
+   * What the prompt says (see promptText), for tasks that are not built in, so routes can be learned
+   * from a saved run without the file its tasks came from. Missing on older runs.
+   */
+  prompt?: string;
 }
 
 export interface BenchRun {
