@@ -2,11 +2,11 @@ import { getTask } from "@/lib/bench/suites";
 import type { BenchArm, BenchRun } from "@/lib/bench/types";
 import { formatMs, formatPercent, formatUsd } from "@/lib/client/format";
 import { getProviderSpec } from "@/lib/providers/registry";
-import { deriveSeed, mean, median, pairedBootstrapMeanDiff } from "@/lib/stats";
-import { ClassifierTrainer, classify, stratifiedFolds } from "./classify";
+import { deriveSeed, mean, median, pairedBootstrapMeanDiff, quantile } from "@/lib/stats";
+import { ClassifierTrainer, classify, promptFolds } from "./classify";
 import { formatTarget } from "./targets";
 import { kindOf, promptText } from "./text";
-import type { Evidence, Prefer, Route, RoutesFile, StrategyResult } from "./types";
+import { MIN_TASKS, type Evidence, type Prefer, type Route, type RoutesFile, type StrategyResult } from "./types";
 
 /**
  * From a benchmark run to routes: which target to use for which kind of task, and whether
@@ -21,8 +21,7 @@ export class LearnError extends Error {
   }
 }
 
-const MIN_TASKS = 10;
-/** A kind with fewer tasks gets no route of its own. */
+/** A kind with fewer tasks, or with one prompt only, gets no route of its own. */
 const MIN_KIND_TASKS = 4;
 const MAX_FALLBACKS = 2;
 const FOLDS = 10;
@@ -33,6 +32,8 @@ const FEW_TASKS = 50;
 const DEFAULT_MAX_LOSS = 0.02;
 /** Splitting by kind has to be at least this much cheaper or faster than one target for everything. */
 const MIN_SAVING = 0.1;
+/** Calls slower than this share of all calls count as if they had taken that long. */
+const SLOW_CALLS = 0.95;
 /** How sure it has to be that the accuracy given up for that stays within the limit. */
 const SURE = 0.8;
 
@@ -55,7 +56,7 @@ export interface NamedTarget {
 export interface KindReport extends NamedTarget {
   kind: string;
   tasks: number;
-  /** False when the kind has too few tasks for a route of its own, so its prompts go to the default. */
+  /** False when the kind has too few tasks or prompts for a route of its own, so its prompts go to the default. */
   routed: boolean;
   /** What `to` did on this kind. */
   evidence: Evidence;
@@ -74,7 +75,7 @@ export interface LearnReport {
   strategy: "by-kind" | "single";
   /** Where each kind would go when split by kind, most tasks first. Not in the routes when the strategy is "single". */
   kinds: KindReport[];
-  /** Routing by kind, measured on tasks held out while learning; null when there are not two kinds to tell apart. */
+  /** Routing by kind, measured on tasks held out while learning; null when there is one kind, or none with enough tasks for a route. */
   byKind: StrategyResult | null;
   /** Always using one target, most accurate first. */
   singles: (NamedTarget & StrategyResult)[];
@@ -82,6 +83,10 @@ export interface LearnReport {
   recognised: { share: number; right: number | null } | null;
   /** Accuracy of routing by kind minus the most accurate single target's, with a 95% interval (0.01 = 1 point). */
   difference: { value: number; lo: number; hi: number } | null;
+  /**
+   * Sentences for a person, the answer first. When split, the second says how the routes compare with one router
+   * or model for everything, which is what the dashboard leads with.
+   */
   verdict: string[];
   notes: string[];
 }
@@ -102,7 +107,8 @@ export interface LearnResult {
 interface Outcome {
   score: number;
   costUsd: number | null;
-  latencyMs: number | null;
+  /** The time of every repetition that succeeded. */
+  latencies: number[];
 }
 
 interface TaskRow {
@@ -114,6 +120,8 @@ interface TaskRow {
 
 const known = (xs: (number | null | undefined)[]) => xs.filter((x): x is number => typeof x === "number" && Number.isFinite(x));
 const orNull = (xs: number[], f: (xs: number[]) => number) => (xs.length ? f(xs) : null);
+/** `a` as a share of `b`; null when either is unknown or `b` is nothing. */
+const ratioOf = (a: number | null, b: number | null) => (a === null || b === null || b <= 0 ? null : a / b);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 function listed(names: string[], max = 4): string {
@@ -146,7 +154,7 @@ function readRun(run: BenchRun, texts: Map<string, string> | undefined, notes: s
   const arms = run.arms.filter((a) => !silent.includes(a) && !gone.includes(a));
   if (arms.length < 2) {
     throw new LearnError(
-      `Routes need at least two targets to choose between, and ${arms.length ? `only ${arms[0].label} answered in this run` : "none answered in this run"}. Run the benchmark with more, such as --routers openrouter=openai/gpt-4o-mini,openrouter=anthropic/claude-sonnet-4.5.`,
+      `Routes need at least two routers or models to choose between, and ${arms.length ? `only ${arms[0].label}` : "none"} answered. Run the benchmark with more, such as --routers openrouter=openai/gpt-4o-mini,openrouter=anthropic/claude-sonnet-4.5.`,
     );
   }
 
@@ -169,7 +177,7 @@ function readRun(run: BenchRun, texts: Map<string, string> | undefined, notes: s
     if (text === undefined) missing.push(t.id);
     const outcomes = arms.map((a) => {
       const c = cells.get(t.id)!.get(a.id)!;
-      return { score: mean(c.score), costUsd: orNull(c.cost, mean), latencyMs: orNull(c.latency, mean) };
+      return { score: mean(c.score), costUsd: orNull(c.cost, mean), latencies: c.latency };
     });
     return { kind: kindOf(t), text: text ?? "", outcomes };
   });
@@ -214,8 +222,18 @@ function measure(outcomes: Outcome[]): StrategyResult {
   return {
     accuracy: mean(outcomes.map((o) => o.score)),
     costUsd: orNull(known(outcomes.map((o) => o.costUsd)), mean),
-    latencyMs: orNull(known(outcomes.map((o) => o.latencyMs)), median),
+    // Over every repetition, like the typical response time in the report on the run.
+    latencyMs: orNull(outcomes.flatMap((o) => o.latencies), median),
   };
+}
+
+/** The mean over tasks. A call counts for `cap` at most, or a single one that took a minute would decide which is faster. */
+const meanTime = (outcomes: Outcome[], cap: number) => orNull(outcomes.filter((o) => o.latencies.length).map((o) => mean(o.latencies.map((ms) => Math.min(ms, cap)))), mean);
+
+/** The most accurate one, and `chosen` when it is just as accurate, so that it is not compared with its equal. */
+function mostAccurate(options: Candidate[], chosen: number): number {
+  const top = choose(options, "accuracy", 0);
+  return options[chosen].accuracy >= options[top].accuracy - 1e-9 ? chosen : top;
 }
 
 const result = ({ accuracy, costUsd, latencyMs }: StrategyResult): StrategyResult => ({ accuracy, costUsd, latencyMs });
@@ -228,7 +246,7 @@ const rounded = (r: StrategyResult): StrategyResult => ({
 });
 
 interface Policy {
-  /** Arm per kind, for the kinds with enough tasks. */
+  /** Arm per kind, for the kinds that can have a route. */
   arms: Map<string, number>;
   fallback: number;
   /** What each arm did on each kind, and over all kinds. */
@@ -236,8 +254,18 @@ interface Policy {
   overall: Evidence[];
 }
 
+/**
+ * The kinds that can have a route of their own: with enough tasks, and with two prompts at least,
+ * because a single one cannot be learned from and held out. Decided once from all tasks, so that the
+ * held-out test tries every route the file gets.
+ */
+function routableKinds(rows: TaskRow[]): Set<string> {
+  const enough = [...groupByKind(rows)].filter(([, set]) => set.length >= MIN_KIND_TASKS && new Set(set.map((r) => r.text)).size > 1);
+  return new Set(enough.map(([kind]) => kind));
+}
+
 /** Apply the rule to every kind and to all tasks together. */
-function learnPolicy(rows: TaskRow[], armCount: number, prefer: Prefer, maxLoss: number): Policy {
+function learnPolicy(rows: TaskRow[], routable: Set<string>, armCount: number, prefer: Prefer, maxLoss: number): Policy {
   const evidence = (set: TaskRow[]): Evidence[] => Array.from({ length: armCount }, (_, a) => ({ tasks: set.length, ...measure(set.map((r) => r.outcomes[a])) }));
   const overall = evidence(rows);
   const arms = new Map<string, number>();
@@ -245,7 +273,7 @@ function learnPolicy(rows: TaskRow[], armCount: number, prefer: Prefer, maxLoss:
   for (const [kind, set] of groupByKind(rows)) {
     const measured = evidence(set);
     byKind.set(kind, measured);
-    if (set.length >= MIN_KIND_TASKS) arms.set(kind, choose(measured, prefer, maxLoss));
+    if (routable.has(kind)) arms.set(kind, choose(measured, prefer, maxLoss));
   }
   return { arms, fallback: choose(overall, prefer, maxLoss), byKind, overall };
 }
@@ -275,25 +303,17 @@ interface HeldOut {
  * a tenth of the tasks, send those where their text is classified, and look up what that target did.
  * A prompt taken for the wrong kind is therefore part of the result.
  */
-function holdOut(rows: TaskRow[], armCount: number, prefer: Prefer, maxLoss: number, seed: number): HeldOut {
-  // The same prompt twice stays on one side of the split, or its copy would give the answer away.
-  const byText = new Map<string, number[]>();
-  rows.forEach((r, i) => {
-    const same = byText.get(r.text);
-    if (same) same.push(i);
-    else byText.set(r.text, [i]);
-  });
-  const groups = [...byText.values()];
-  const folds = stratifiedFolds(groups.map((g) => rows[g[0]].kind), rows.length < LEAVE_ONE_OUT_BELOW ? groups.length : FOLDS, deriveSeed(seed, "learn-folds"));
+function holdOut(rows: TaskRow[], routable: Set<string>, armCount: number, prefer: Prefer, maxLoss: number, seed: number): HeldOut {
+  const folds = promptFolds(rows, rows.length < LEAVE_ONE_OUT_BELOW ? rows.length : FOLDS, deriveSeed(seed, "learn-folds"));
   const trainer = new ClassifierTrainer(rows);
   const sent = new Array<number>(rows.length);
   let recognised = 0;
   let right = 0;
   for (const fold of folds) {
-    const held = new Set(fold.flatMap((g) => groups[g]));
+    const held = new Set(fold);
     const rest = rows.map((_, i) => i).filter((i) => !held.has(i));
     const classifier = trainer.train(rest, deriveSeed(seed, "learn-thresholds"));
-    const policy = learnPolicy(rest.map((i) => rows[i]), armCount, prefer, maxLoss);
+    const policy = learnPolicy(rest.map((i) => rows[i]), routable, armCount, prefer, maxLoss);
     for (const i of held) {
       const { kind } = classify(classifier, rows[i].text);
       if (kind !== null) recognised++;
@@ -310,18 +330,28 @@ type Interval = { value: number; lo: number; hi: number };
 interface Trial {
   result: StrategyResult;
   recognised: HeldOut["recognised"];
+  /**
+   * Its cost as a share of what the one target for everything costs, or its time when speed is preferred;
+   * null when a cost is unknown or there is nothing to save. The time is the mean per task: the median of a
+   * mix jumps from one target's to the other's, so it does not say how much time is saved.
+   */
+  ratio: number | null;
+  /** The arms without a known cost among the one for everything and those that were sent tasks. */
+  unpriced: number[];
   overAlone: Interval;
   overBest: Interval;
   /** The difference with the most accurate target is above this with SURE confidence. */
   atLeast: number;
 }
 
-function tryByKind(rows: TaskRow[], overall: Evidence[], alone: number, best: number, prefer: Prefer, maxLoss: number, seed: number): Trial {
-  const { sent, recognised } = holdOut(rows, overall.length, prefer, maxLoss, seed);
+function tryByKind(rows: TaskRow[], routable: Set<string>, overall: Evidence[], alone: number, best: number, prefer: Prefer, maxLoss: number, seed: number): Trial {
+  const { sent, recognised } = holdOut(rows, routable, overall.length, prefer, maxLoss, seed);
   const outcomes = rows.map((r, i) => r.outcomes[sent[i]]);
   const result = measure(outcomes);
   // Averaging only the known costs would make a mix look cheap because one of its targets hides its price.
   if (sent.some((a) => overall[a].costUsd === null)) result.costUsd = null;
+  const slow = quantile(rows.flatMap((r) => r.outcomes.flatMap((o) => o.latencies)), SLOW_CALLS);
+  const ratio = prefer === "speed" ? ratioOf(meanTime(outcomes, slow), meanTime(rows.map((r) => r.outcomes[alone]), slow)) : ratioOf(result.costUsd, overall[alone].costUsd);
   const over = (arm: number, alpha = 0.05): Interval => {
     const d = pairedBootstrapMeanDiff(
       outcomes.map((o) => o.score),
@@ -331,7 +361,8 @@ function tryByKind(rows: TaskRow[], overall: Evidence[], alone: number, best: nu
     return { value: d.estimate, lo: d.lo, hi: d.hi };
   };
   // The lower end of an interval that leaves out 20% on each side is what 80% confidence is about.
-  return { result, recognised, overAlone: over(alone), overBest: over(best), atLeast: over(best, 2 * (1 - SURE)).lo };
+  const unpriced = [...new Set([alone, ...sent])].filter((a) => overall[a].costUsd === null);
+  return { result, recognised, ratio, unpriced, overAlone: over(alone), overBest: over(best), atLeast: over(best, 2 * (1 - SURE)).lo };
 }
 
 /**
@@ -340,11 +371,10 @@ function tryByKind(rows: TaskRow[], overall: Evidence[], alone: number, best: nu
  * likely within the limit ("unsure" when only that last part fails), or so much more accurate that
  * chance does not explain it.
  */
-function paysOff({ result: byKind, overAlone, atLeast }: Trial, alone: StrategyResult, bestAccuracy: number, prefer: Prefer, maxLoss: number): "yes" | "no" | "unsure" {
+function paysOff({ result: byKind, ratio, overAlone, atLeast }: Trial, alone: StrategyResult, bestAccuracy: number, prefer: Prefer, maxLoss: number): "yes" | "no" | "unsure" {
   if (overAlone.lo > 0 && (prefer === "accuracy" || byKind.accuracy > alone.accuracy + maxLoss)) return "yes";
   if (prefer === "accuracy" || byKind.accuracy < bestAccuracy - maxLoss - 1e-9) return "no";
-  const [now, before] = prefer === "cost" ? [byKind.costUsd, alone.costUsd] : [byKind.latencyMs, alone.latencyMs];
-  if (now === null || before === null || now > before * (1 - MIN_SAVING)) return "no";
+  if (ratio === null || ratio > 1 - MIN_SAVING + 1e-9) return "no";
   return atLeast >= -maxLoss - 1e-9 ? "yes" : "unsure";
 }
 
@@ -365,38 +395,45 @@ function prices(r: StrategyResult, prefer: Prefer): string {
   return `${time}${r.costUsd === null ? "" : ` at ${formatUsd(r.costUsd)}`}`;
 }
 
-/** "cost 49% less", "cost 11× less", "cost 30% more" or "cost about the same"; null when a cost is unknown. */
-function costChange(a: StrategyResult, b: StrategyResult, verb: "cost" | "costs"): string | null {
-  if (a.costUsd === null || b.costUsd === null || b.costUsd <= 0) return null;
-  if (a.costUsd <= 0) return `${verb} nothing`;
-  const ratio = a.costUsd / b.costUsd;
+/** "cost 49% less", "cost 11× less", "cost 30% more" or "cost about the same". */
+function costChange(ratio: number | null, verb: "cost" | "costs"): string | null {
+  if (ratio === null) return null;
+  if (ratio <= 0) return `${verb} nothing`;
   if (Math.abs(ratio - 1) < 0.05) return `${verb} about the same`;
   if (ratio <= 0.2) return `${verb} ${Math.round(1 / ratio)}× less`;
   if (ratio >= 5) return `${verb} ${Math.round(ratio)}× as much`;
   return `${verb} ${Math.round(Math.abs(ratio - 1) * 100)}% ${ratio < 1 ? "less" : "more"}`;
 }
 
-function timeChange(a: StrategyResult, b: StrategyResult, verb: "take" | "takes"): string | null {
-  if (a.latencyMs === null || b.latencyMs === null || b.latencyMs <= 0) return null;
-  const ratio = a.latencyMs / b.latencyMs;
+function timeChange(ratio: number | null, verb: "take" | "takes" | "typically takes"): string | null {
+  if (ratio === null) return null;
   if (Math.abs(ratio - 1) < 0.05) return `${verb} about as long`;
   return `${verb} ${Math.round(Math.abs(ratio - 1) * 100)}% ${ratio < 1 ? "less" : "more"} time`;
 }
 
-/** A loss is named from one point on; a gain only when chance does not explain it. */
-function accuracyChange(d: Interval): string | null {
+/** What routing by kind changes about the cost, or about the time when speed is preferred. */
+function savingOf({ ratio }: Trial, prefer: Prefer, s: "" | "s"): string | null {
+  if (prefer !== "speed") return costChange(ratio, `cost${s}`);
+  const time = timeChange(ratio, `take${s}`);
+  return time && `${time} on average`;
+}
+
+/** Rounded the way `points` shows it: to a tenth of a point. */
+const shown = (x: number) => Math.round(x * 1000) / 1000;
+
+/** A loss is named from one point on, a gain only when chance does not explain it, and a small gain only when accuracy is what matters. */
+function accuracyChange(d: Interval, prefer: Prefer): string | null {
   if (d.value <= -0.01) return `${points(d.value)} less accurate`;
-  return d.value >= 0.01 && d.lo > 0 ? `${points(d.value)} more accurate` : null;
+  return shown(d.value) >= (prefer === "accuracy" ? 0.001 : 0.01) && d.lo > 0 ? `${points(d.value)} more accurate` : null;
 }
 
 /** What a 95% interval on the difference in accuracy says. */
 function rangeSentence(tasks: number, d: Interval, than: string): string {
-  if (d.lo === d.hi) return `On the ${tasks} tasks measured, the routes scored the same as ${than} on every one.`;
-  const side = (x: number) => (x < 0 ? "lower" : "higher");
-  const range =
-    d.lo < 0 === d.hi < 0
-      ? `${(Math.min(Math.abs(d.lo), Math.abs(d.hi)) * 100).toFixed(1)} and ${points(Math.max(Math.abs(d.lo), Math.abs(d.hi)))} ${side(d.lo)}`
-      : `${points(d.lo)} ${side(d.lo)} and ${points(d.hi)} ${side(d.hi)}`;
+  if (d.lo === 0 && d.hi === 0) return `On the ${tasks} tasks measured, the routes scored the same as ${than} on every one.`;
+  const [lo, hi] = [shown(d.lo), shown(d.hi)];
+  // An end that is shown as 0.0 is on the side of the other one.
+  const oneSide = (near: number, far: number, side: string) => `${(Math.abs(near) * 100).toFixed(1)} and ${points(far)} ${side}`;
+  const range = lo >= 0 ? oneSide(lo, hi, "higher") : hi <= 0 ? oneSide(hi, lo, "lower") : `${points(lo)} lower and ${points(hi)} higher`;
   return `Measured on ${tasks} tasks, so the accuracy of the routes is likely between ${range} than that of ${than}.`;
 }
 
@@ -408,22 +445,23 @@ function rangeSentence(tasks: number, d: Interval, than: string): string {
 export function learnRoutes(run: BenchRun, opts: LearnOptions = {}): LearnResult {
   const prefer = opts.prefer ?? "cost";
   const maxLoss = opts.maxLoss ?? DEFAULT_MAX_LOSS;
-  if (!(maxLoss >= 0 && maxLoss <= 1)) throw new LearnError("maxLoss is a share of answers from 0 to 1: 0.02 allows losing 2 points of accuracy.");
+  if (!(maxLoss >= 0 && maxLoss <= 1)) throw new LearnError("maxLoss must be a share of answers from 0 to 1. For example, 0.02 allows losing 2 points of accuracy.");
   const seed = opts.seed ?? run.config?.seed ?? 1;
   const notes: string[] = [];
   const { arms, rows, builtInOnly } = readRun(run, opts.texts, notes);
 
   const targets: NamedTarget[] = arms.map((a) => ({ to: formatTarget(a), label: a.label || formatTarget(a) }));
-  const policy = learnPolicy(rows, arms.length, prefer, maxLoss);
+  const routable = routableKinds(rows);
+  const policy = learnPolicy(rows, routable, arms.length, prefer, maxLoss);
   const { overall } = policy;
-  const mostAccurate = choose(overall, "accuracy", 0);
   const alone = policy.fallback;
+  const best = mostAccurate(overall, alone);
 
   const kindSets = groupByKind(rows);
-  const canSplit = kindSets.size > 1 && policy.arms.size > 0 && new Set(rows.map((r) => r.text)).size > 1;
-  const trial = canSplit ? tryByKind(rows, overall, alone, mostAccurate, prefer, maxLoss, seed) : null;
-  const worth = trial ? paysOff(trial, overall[alone], overall[mostAccurate].accuracy, prefer, maxLoss) : "no";
-  const split = worth === "yes" ? trial : null;
+  const trial = kindSets.size > 1 && routable.size > 0 ? tryByKind(rows, routable, overall, alone, best, prefer, maxLoss, seed) : null;
+  const worth = trial ? paysOff(trial, overall[alone], overall[best].accuracy, prefer, maxLoss) : "no";
+  const everywhere = [...policy.arms.values()].every((a) => a === alone);
+  const split = worth === "yes" && !everywhere ? trial : null;
 
   const route = (arm: number, evidence: Evidence[]): Route => {
     const others = targets.map((_, i) => i).filter((i) => i !== arm);
@@ -439,31 +477,36 @@ export function learnRoutes(run: BenchRun, opts: LearnOptions = {}): LearnResult
     const own = policy.arms.get(kind);
     const arm = own ?? alone;
     const evidence = policy.byKind.get(kind)!;
-    const top = choose(evidence, "accuracy", 0);
-    const best = evidence[arm].accuracy >= evidence[top].accuracy ? arm : top;
-    kinds.push({ kind, tasks: set.length, ...targets[arm], routed: own !== undefined, evidence: evidence[arm], best: { ...targets[best], ...evidence[best] } });
+    const top = mostAccurate(evidence, arm);
+    kinds.push({ kind, tasks: set.length, ...targets[arm], routed: own !== undefined, evidence: evidence[arm], best: { ...targets[top], ...evidence[top] } });
     if (own !== undefined) routes.push([kind, route(arm, evidence)]);
   }
 
   const single = (arm: number): Single => ({ ...targets[arm], ...result(overall[arm]) });
   const singles = targets.map((_, i) => single(i)).sort((a, b) => b.accuracy - a.accuracy);
+  const unpriced = targets.filter((_, i) => overall[i].costUsd === null).map((t) => t.label);
   const verdict = split
-    ? splitVerdict(rows.length, split, single(alone), single(mostAccurate), prefer)
-    : singleVerdict(rows.length, trial, worth === "unsure", [...policy.arms.values()].every((a) => a === alone), single(alone), single(mostAccurate), prefer, maxLoss);
+    ? splitVerdict(rows.length, split, single(alone), single(best), prefer)
+    : singleVerdict({ tasks: rows.length, trial, unsure: worth === "unsure", everywhere, kinds, unpriced: (trial?.unpriced ?? []).map((a) => targets[a].label), alone: single(alone), best: single(best), prefer, maxLoss });
 
   if (split && split.recognised.right !== null) {
-    notes.unshift(`${formatPercent(split.recognised.share, 0)} of the held-out prompts were recognised, and ${formatPercent(split.recognised.right, 0)} of those as the right kind. The rest go to the default route, ${targets[alone].label}.`);
+    notes.unshift(`Routing by kind recognised ${formatPercent(split.recognised.share, 0)} of the prompts it had not seen, and ${formatPercent(split.recognised.right, 0)} of those as the right kind. A prompt that is not recognised goes to the default route, ${targets[alone].label}.`);
   }
   // The same held-out answers chose the strategy and score it, so the score of a split leans high.
-  if (split) notes.push("Routing by kind was chosen for how it did on these held-out prompts, so expect a little less than these numbers, and check it on prompts from a new run.");
-  const small = kinds.filter((k) => !k.routed).map((k) => k.kind);
-  if (split && small.length) notes.push(`${listed(small)} ${small.length === 1 ? "has" : "have"} fewer than ${MIN_KIND_TASKS} tasks, so ${small.length === 1 ? "its" : "their"} prompts go to the default route.`);
-  if (kindSets.size === 1 && !builtInOnly) notes.push('Every task is the same kind. Give your tasks a "category", such as "support" or "sql", to see whether each kind should go to its own target.');
-  const unpriced = targets.filter((_, i) => overall[i].costUsd === null).map((t) => t.label);
+  if (split) notes.push("Routing by kind was chosen for how it did on the prompts of this run, so expect a little less than these numbers, and check it on prompts from a new run.");
+  const unrouted = (why: string, set: KindReport[]) => {
+    const [has, its] = set.length === 1 ? ["has", "its"] : ["have", "their"];
+    if (set.length) notes.push(`${listed(set.map((k) => k.kind))} ${has} ${why}, so ${split ? `${its} prompts go to the default route` : `a route of ${its} own was not tried`}.`);
+  };
+  if (trial) {
+    unrouted(`fewer than ${MIN_KIND_TASKS} tasks`, kinds.filter((k) => !k.routed && k.tasks < MIN_KIND_TASKS));
+    unrouted("only copies of one prompt", kinds.filter((k) => !k.routed && k.tasks >= MIN_KIND_TASKS));
+  }
+  if (kindSets.size === 1 && !builtInOnly) notes.push('Every task is the same kind. Give your tasks a "category", such as "support" or "sql", to see whether each kind should go to its own router or model.');
   if (prefer === "cost" && unpriced.length) {
     notes.push(
       unpriced.length === arms.length
-        ? "No target reported a cost, so these routes go by accuracy alone."
+        ? "No router or model reported a cost, so these routes go by accuracy alone."
         : `The cost of ${listed(unpriced)} is not known, so ${unpriced.length === 1 ? "it counts" : "they count"} as the most expensive.`,
     );
   }
@@ -486,7 +529,7 @@ export function learnRoutes(run: BenchRun, opts: LearnOptions = {}): LearnResult
         maxLoss,
         strategy: split ? "by-kind" : "single",
         heldOut: rounded(split ? split.result : overall[alone]),
-        best: { to: targets[mostAccurate].to, ...rounded(overall[mostAccurate]) },
+        best: { to: targets[best].to, ...rounded(overall[best]) },
       },
       ...(split ? { classifier: new ClassifierTrainer(rows).train(undefined, deriveSeed(seed, "learn-thresholds")) } : {}),
     },
@@ -510,41 +553,69 @@ export function learnRoutes(run: BenchRun, opts: LearnOptions = {}): LearnResult
 
 type Single = NamedTarget & StrategyResult;
 
-function splitVerdict(tasks: number, { result: byKind, overAlone, overBest }: Trial, alone: Single, best: Single, prefer: Prefer): string[] {
-  const accuracy = accuracyChange(overAlone);
-  const change = prefer === "speed" ? timeChange(byKind, alone, "take") : costChange(byKind, alone, "cost");
+function splitVerdict(tasks: number, trial: Trial, alone: Single, best: Single, prefer: Prefer): string[] {
+  const accuracy = accuracyChange(trial.overAlone, prefer);
+  const change = savingOf(trial, prefer, "");
   const so = !change ? `are ${accuracy ?? "about as accurate"}` : accuracy ? `${change} and are ${accuracy}` : `${change} for about the same accuracy`;
+  // The time shown is the typical one and the saving is on the mean, so one does not follow from the other.
+  const joined = prefer === "speed" && change ? ", and" : ", so";
   return [
-    `Routing by kind of task got ${scored(byKind, prefer)} on prompts it had not seen.`,
-    `Always using ${alone.label} gets ${pct(alone.accuracy)}${prices(alone, prefer)}, so the routes ${so}.`,
-    ...(best.to === alone.to ? [] : [`${best.label} is the most accurate single target: ${pct(best.accuracy)}${prices(best, prefer)}.`]),
-    rangeSentence(tasks, overBest, best.label),
+    `Routing by kind of task got ${scored(trial.result, prefer)} on prompts it had not seen.`,
+    `Always using ${alone.label} gets ${pct(alone.accuracy)}${prices(alone, prefer)}${joined} the routes ${so}.`,
+    ...(best.to === alone.to ? [] : [`${best.label} is the most accurate single router or model: ${pct(best.accuracy)}${prices(best, prefer)}.`]),
+    rangeSentence(tasks, trial.overBest, best.label),
   ];
 }
 
-/** `everywhere`: every kind of task would go to `alone` anyway. */
-function singleVerdict(tasks: number, trial: Trial | null, unsure: boolean, everywhere: boolean, alone: Single, best: Single, prefer: Prefer, maxLoss: number): string[] {
+interface SingleCase {
+  tasks: number;
+  trial: Trial | null;
+  /** Routing by kind saves enough, but may lose too much accuracy. */
+  unsure: boolean;
+  /** Every kind that can have a route would go to `alone` anyway. */
+  everywhere: boolean;
+  kinds: KindReport[];
+  /** Whose unknown cost makes the saving unknown. */
+  unpriced: string[];
+  alone: Single;
+  best: Single;
+  prefer: Prefer;
+  maxLoss: number;
+}
+
+function singleVerdict({ tasks, trial, unsure, everywhere, kinds, unpriced, alone, best, prefer, maxLoss }: SingleCase): string[] {
   const out = [`Use ${alone.label} for everything: ${scored(alone, prefer)}.`];
-  if (best.to !== alone.to) {
-    const change = prefer === "speed" ? timeChange(best, alone, "takes") : costChange(best, alone, "costs");
-    out.push(`${best.label} is ${points(best.accuracy - alone.accuracy)} more accurate${change ? ` but ${change}` : ""}.`);
+  const behind = shown(best.accuracy - alone.accuracy);
+  if (behind > 0) {
+    // The rule went by the typical times, so this does too.
+    const change = prefer === "speed" ? timeChange(ratioOf(best.latencyMs, alone.latencyMs), "typically takes") : costChange(ratioOf(best.costUsd, alone.costUsd), "costs");
+    out.push(`${best.label} is ${points(behind)} more accurate${change ? ` but ${change}` : ""}.`);
   }
-  if (!trial) return out;
-  if (everywhere) return [...out, "It is also the right choice for each kind of task on its own, so there is nothing to gain from routing by kind."];
+  if (!trial) {
+    // A single kind has a note of its own.
+    if (kinds.length < 2) return out;
+    return [...out, `Routing by kind of task was not tried, because no kind has the ${MIN_KIND_TASKS} tasks and 2 different prompts that a route of its own needs. Use broader categories or more tasks.`];
+  }
+  if (everywhere) {
+    const each = kinds.every((k) => k.routed) ? "each kind of task on its own" : "each kind of task with enough tasks to check";
+    return [...out, `It is also the right choice for ${each}, so there is nothing to gain from routing by kind.`];
+  }
   const byKind = trial.result;
   const got = `on prompts it had not seen it got ${scored(byKind, prefer)}`;
-  if (byKind.accuracy - alone.accuracy >= 0.01 && (prefer === "accuracy" || byKind.accuracy - alone.accuracy > maxLoss)) {
+  const gain = byKind.accuracy - alone.accuracy;
+  if (gain >= 0.01 && (prefer === "accuracy" || gain > maxLoss)) {
     return [...out, `Routing by kind of task may be more accurate, but ${tasks} tasks cannot show it: ${got}. Learn again from a run with more tasks to find out.`];
   }
-  const change = prefer === "speed" ? timeChange(byKind, alone, "takes") : costChange(byKind, alone, "costs");
+  const failed = (why: string | null) => [...out, `Routing by kind of task did not pay off: ${got}${why ? `, ${why}` : ""}.`];
+  if (prefer === "accuracy") return failed(`which is not ${gain > 1e-9 ? "clearly " : ""}more accurate`);
+  if (byKind.accuracy < best.accuracy - maxLoss - 1e-9) return failed(`${points(best.accuracy - byKind.accuracy)} less accurate than ${best.label}`);
+  if (prefer === "cost" && alone.costUsd === 0) return [...out, `Routing by kind of task has nothing to save, because ${alone.label} already costs nothing: ${got}.`];
+  if (prefer === "cost" && trial.ratio === null) {
+    return [...out, `Whether routing by kind of task saves anything cannot be told, because the cost of ${listed(unpriced)} is not known: ${got}.`];
+  }
+  const change = savingOf(trial, prefer, "s");
   if (unsure) {
     return [...out, `Routing by kind of task looks promising, but ${tasks} tasks are too few to be sure it stays within ${points(maxLoss)} of ${best.label}: ${got}${change ? `, which ${change}` : ""}. Learn again from a run with more tasks to find out.`];
   }
-  const why =
-    prefer === "accuracy"
-      ? "which is not more accurate"
-      : byKind.accuracy < best.accuracy - maxLoss - 1e-9
-        ? `${points(best.accuracy - byKind.accuracy)} less accurate than ${best.label}`
-        : change && `which ${/less( time)?$/.test(change) ? change.replace(" ", " only ") : change}`;
-  return [...out, `Routing by kind of task did not pay off: ${got}${why ? `, ${why}` : ""}.`];
+  return failed(change && `which ${/ less\b/.test(change) ? change.replace(" ", " only ") : change}`);
 }

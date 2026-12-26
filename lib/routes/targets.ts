@@ -12,7 +12,7 @@ export class RoutesError extends Error {
 /** "openrouter=openai/gpt-4o-mini" is a router with a pinned model; "openrouter" lets the router choose. */
 export function parseTarget(text: string): RouteTarget {
   const entry = text.trim();
-  if (!entry) throw new RoutesError('A target is empty. Write a router id, such as "openrouter", or a router and a model, such as "openrouter=openai/gpt-4o-mini".');
+  if (!entry) throw new RoutesError('A router or model is missing. Write a router id, such as "openrouter", or a router and a model, such as "openrouter=openai/gpt-4o-mini".');
   const eq = entry.indexOf("=");
   const providerId = (eq < 0 ? entry : entry.slice(0, eq)).trim();
   const model = eq < 0 ? "" : entry.slice(eq + 1).trim();

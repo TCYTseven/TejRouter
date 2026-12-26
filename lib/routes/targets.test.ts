@@ -26,7 +26,7 @@ describe("parseTarget", () => {
       }
       throw new Error(`"${text}" was accepted`);
     };
-    expect(message(" ")).toMatch(/empty/);
+    expect(message(" ")).toMatch(/^A router or model is missing\./);
     expect(message("openruoter=x")).toMatch(/Unknown router "openruoter".*openrouter/);
     expect(message("openai/gpt-4o-mini")).toMatch(/openrouter=openai\/gpt-4o-mini/);
     expect(message("openrouter=")).toMatch(/names no model/);

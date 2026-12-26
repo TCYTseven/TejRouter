@@ -48,7 +48,7 @@ class Reader {
     try {
       return formatTarget(parseTarget(text));
     } catch (e) {
-      this.fail(where, `is not a target. ${(e as Error).message}`);
+      this.fail(where, `is not a router or model. ${(e as Error).message}`);
     }
   }
 
@@ -63,7 +63,7 @@ class Reader {
     if (o.to === undefined) this.fail(where, 'needs a "to", such as "openrouter=openai/gpt-4o-mini".');
     const to = this.target(o.to, `${where}.to`);
     const list = o.fallbacks ?? [];
-    if (!Array.isArray(list)) this.fail(`${where}.fallbacks`, `must be a list of targets, got ${show(list)}.`);
+    if (!Array.isArray(list)) this.fail(`${where}.fallbacks`, `must be a list of routers or models, got ${show(list)}.`);
     const fallbacks = unique(list.map((x, i) => this.target(x, `${where}.fallbacks[${i}]`))).filter((x) => x !== to);
     return { to, fallbacks, ...(o.evidence == null ? {} : { evidence: this.evidence(o.evidence, `${where}.evidence`) }) };
   }
@@ -142,7 +142,7 @@ export function parseRoutes(text: string, name: string = ROUTES_FILE): RoutesFil
 /** Routes without a file: everything goes to the first target, the rest are its fallbacks. */
 export function singleRoute(targets: string[]): RoutesFile {
   const [to, ...rest] = unique(targets.map((t) => formatTarget(parseTarget(t))));
-  if (to === undefined) throw new RoutesError("Name at least one target, such as openrouter=openai/gpt-4o-mini.");
+  if (to === undefined) throw new RoutesError("Name at least one router or model, such as openrouter=openai/gpt-4o-mini.");
   return { version: 1, createdAt: new Date().toISOString(), default: { to, fallbacks: rest }, routes: {} };
 }
 

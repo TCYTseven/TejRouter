@@ -958,11 +958,11 @@ Model-level checks: Bradley-Terry satisfies its likelihood equations and recover
 
 ### 30.1 What is compared
 
-For arm `a` and task `t`, over repetitions: the mean score (Section 2.1, so a failed call counts as wrong and the accuracy is the one in the report), the mean of the known costs, and the mean latency of the calls that succeeded. Only tasks that every arm was sent count. An arm that never answered is left out. A run needs two arms and ten such tasks.
+For arm `a` and task `t`, over repetitions: the mean score (Section 2.1, so a failed call counts as wrong and the accuracy is the one in the report), the mean of the known costs, and the latencies of the calls that succeeded. Only tasks that every arm was sent count. An arm that never answered is left out. A run needs two arms and ten such tasks.
 
 A task's **kind** is its category for your own tasks and its task set for the built-in ones. The `hard` and `rephrase` sets mix kinds, so their tasks are sorted under the ordinary ones by category.
 
-Over a set of tasks, accuracy and cost are means and latency is the median. A cost is null when no call of an arm reported one, and the cost of a mix of arms is null when any of them has a null cost.
+Over a set of tasks, accuracy and cost are means. The time shown is the median latency over all tasks and repetitions, as in the typical response time of the report. How much time routing by kind saves is measured on the mean latency per task (the mean over its repetitions) instead: the median of a mix of a fast and a slow arm jumps from one to the other around the point where each gets half of the tasks. In that mean, a call counts for at most the 95th percentile of all successful calls in the run, so that a single call that took a minute does not decide which arm is faster. A cost is null when no call of an arm reported one, and the cost of a mix of arms is null when any of them has a null cost.
 
 ### 30.2 The rule
 
@@ -977,7 +977,7 @@ choice   = the cheapest eligible arm        (prefer cost)
 
 An unknown cost or latency counts as the worst one. Ties go to the more accurate arm, then the cheaper one, then the one listed first.
 
-The rule is applied to all tasks together, which gives the default route, and to each kind with at least 4 tasks. The accuracies of a kind are used as measured. Pulling them toward each arm's overall accuracy was tried and left out: a cheap model that is right on every task of one kind and wrong on the others then loses the kind it is good at, and once the condition in 30.5 is in place it prevents very few lucky choices.
+The rule is applied to all tasks together, which gives the default route, and to each kind that has at least 4 tasks and 2 different prompts. Which kinds have that is decided once, from all tasks. The accuracies of a kind are used as measured. Pulling them toward each arm's overall accuracy was tried and left out: a cheap model that is right on every task of one kind and wrong on the others then loses the kind it is good at, and once the condition in 30.5 is in place it prevents very few lucky choices.
 
 Each route also lists up to two fallbacks: arms on another router first, then the most accurate ones on that kind.
 
@@ -987,27 +987,29 @@ Live requests carry no category, so `serve` has to tell the kind from the text. 
 
 - **Features:** words, pairs of adjacent words, and a few about shape (length, share of digits, code, a question mark, many lines). Text without spaces between words, such as Japanese, is read as pairs of characters. The rules the built-in tasks add about how to format the reply are left out, because no real prompt has them.
 - **Weights:** `(1 + ln tf) · ln((N + 1) / (df + ½))`, where `tf` counts the feature in the prompt and `df` the examples that have it. Vectors are scaled to length 1.
-- **Kinds:** the mean vector of the kind's examples, cut to its 100 heaviest features (fewer when there are more than ten kinds) and scaled to length 1.
-- **Score:** the cosine similarity of prompt and kind. A word that is in no example adds to the prompt's length but to no kind, so an unfamiliar prompt is similar to nothing.
+- **Kinds:** the mean vector of the kind's examples, cut to its 100 heaviest features (fewer when there are more than ten kinds) and scaled to length 1. Words that are in more than 20% of the examples are kept as well.
+- **Score:** the cosine similarity of prompt and kind. A word that was not kept adds to the prompt's length, with the weight of the rarest word that was, but to no kind. An unfamiliar prompt is therefore similar to nothing.
 
-A prompt is recognised when its best score is at least `minScore` and leads the second by at least `minLead`. Otherwise it goes to the default route. Both thresholds come from 5-fold cross-validation among the examples: the pair that recognises the most prompts while at least 90% of the recognised ones are right. When no pair reaches 90%, the most precise pair that recognises a tenth of the prompts is used. `minScore` is never below the similarity that 95% of prompts have to their second-best kind, unless that would turn away more than 5% of the prompts it gets right.
+A prompt is recognised when its best score is at least `minScore` and leads the second by at least `minLead`. Otherwise it goes to the default route. Both thresholds come from 5-fold cross-validation among the examples, with copies of a prompt in the same fold: the pair that recognises the most prompts while at least 90% of the recognised ones are right. When no pair reaches 90%, the most precise pair that recognises a tenth of the prompts is used. `minScore` is never below the similarity that 95% of prompts have to their second-best kind, unless that would turn away more than 5% of the prompts it gets right.
 
 On the 249 standard built-in tasks, 79% of held-out prompts are recognised and 90% of those are right. Tasks within a built-in set are phrased alike, so prompts from an application are recognised less often: 20 of 64 prompts written to look like application traffic were, 18 of them correctly, and none of the 12 whose kind the built-in tasks do not cover was mistaken for another. Learning from your own prompts is what raises this.
 
 ### 30.4 The held-out test
 
-Choosing the best arm per kind and scoring it on the same tasks would flatter it. So the tasks are split into 10 folds that each hold the same share of every kind (one task per fold below 30 tasks; copies of a prompt stay together). For each fold, the classifier, its thresholds and the rule are learned on the other folds, every task in the fold is sent where its **text** is classified, and what that arm did on the task in the run is looked up. A prompt taken for the wrong kind is part of the result. These outcomes give the accuracy, cost and time of routing by kind.
+Choosing the best arm per kind and scoring it on the same tasks would flatter it. So the tasks are split into 10 folds that each hold the same share of every kind (one task per fold below 30 tasks; copies of a prompt stay together). For each fold, the classifier, its thresholds and the rule are learned on the other folds, for the same kinds as in the file, so that no route in it goes untested. Every task in the fold is sent where its **text** is classified, and what that arm did on the task in the run is looked up. A prompt taken for the wrong kind is part of the result. These outcomes give the accuracy, cost and time of routing by kind.
 
-The difference in accuracy with a single arm is the mean over tasks of the paired differences, with a 95% percentile bootstrap interval over tasks (Section 6, 2000 resamples).
+The difference in accuracy with a single arm is the mean over tasks of the paired differences, with a 95% percentile bootstrap interval over tasks (Section 6, 2000 resamples). Copies of a prompt count as separate tasks there, so many of them make the interval too narrow.
 
 ### 30.5 When the routes split by kind
 
-Let `alone` be the arm the rule picks for all tasks. The routes split by kind only when, on held-out tasks, one of these holds:
+Let `alone` be the arm the rule picks for all tasks. The routes split by kind only when the rule picks another arm for at least one kind and, on held-out tasks, one of these holds:
 
-- routing by kind is within `maxLoss` of the most accurate single arm, the bootstrap puts it above that limit in at least 80% of resamples, and it is at least 10% cheaper (or faster) than `alone`;
+- routing by kind is within `maxLoss` of the most accurate single arm, the bootstrap puts it above that limit in at least 80% of resamples, and it costs at least 10% less than `alone` (with a preference for speed: its mean latency per task, with slow calls capped as in 30.1, is at least 10% lower);
 - routing by kind is more accurate than `alone`, the interval of the difference is above 0, and accuracy is the preference or the gain is larger than `maxLoss`.
 
-Otherwise the file has one route, `alone`, and the verdict says that splitting did not pay off, or that there are too few tasks to be sure when only the 80% is missing. The final routes and classifier are learned from all tasks.
+With a preference for cost, the first condition cannot hold when `alone` is free, because there is nothing to save, or when the cost of `alone` or of an arm that was sent tasks is unknown.
+
+Otherwise the file has one route, `alone`, and the verdict says why: splitting did not pay off, it was not tried because no kind has enough tasks, a missing cost makes it impossible to tell, or there are too few tasks to be sure (when only the 80% is missing). The final routes and classifier are learned from all tasks.
 
 **How well this works.** Checked on simulated runs where the true accuracy of every arm on every kind is known.
 

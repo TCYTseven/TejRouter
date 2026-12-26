@@ -91,7 +91,9 @@ interface Compiled {
   weights: Float64Array;
   /** What a word outside the model weighs: as much as the rarest one in it. */
   unknown: number;
-  kinds: { kind: string; center: Float64Array }[];
+  kinds: string[];
+  /** For each feature, the kinds that have it (by position in `kinds`) and how much of it. Stored this way because most kinds have few of the features. */
+  centers: ([kind: number, x: number][] | undefined)[];
 }
 
 interface Doc {
@@ -117,10 +119,10 @@ function scoreDoc(m: Compiled, d: Doc): { kind: string; score: number }[] {
     }
     const x = w * d.values[i];
     norm += x * x;
-    for (let k = 0; k < dots.length; k++) dots[k] += x * m.kinds[k].center[id];
+    for (const [k, c] of m.centers[id] ?? []) dots[k] += x * c;
   }
   const scale = norm > 0 ? 1 / Math.sqrt(norm) : 0;
-  return m.kinds.map((k, i) => ({ kind: k.kind, score: dots[i] * scale })).sort((a, b) => b.score - a.score);
+  return m.kinds.map((kind, k) => ({ kind, score: dots[k] * scale })).sort((a, b) => b.score - a.score);
 }
 
 const lead = (s: { score: number }[]) => (s[0]?.score ?? 0) - (s[1]?.score ?? 0);
@@ -130,11 +132,12 @@ const round = (x: number, digits: number) => Number(x.toFixed(digits));
 export class ClassifierTrainer {
   private readonly names: string[] = [];
   private readonly single: boolean[] = [];
-  private readonly docs: (Doc & { kind: string })[];
+  private readonly docs: (Doc & Example)[];
 
   constructor(examples: Example[]) {
     const index = new Map<string, number>();
     this.docs = examples.map((e) => ({
+      text: e.text,
       kind: e.kind,
       ...toDoc(features(e.text), (name) => {
         let id = index.get(name);
@@ -154,22 +157,17 @@ export class ClassifierTrainer {
     const model = this.fit(at);
     const { minScore, minLead } = this.calibrate(at, seed);
     const kept: [string, number][] = [];
+    const own = model.kinds.map((): [string, number][] => []);
     model.weights.forEach((w, id) => {
-      if (w >= 0) kept.push([this.names[id], w]);
+      if (w < 0) return;
+      kept.push([this.names[id], w]);
+      for (const [k, x] of model.centers[id] ?? []) if (x > 0) own[k].push([this.names[id], x]);
     });
     return {
       minScore,
       minLead,
       weights: Object.fromEntries(kept),
-      kinds: Object.fromEntries(
-        model.kinds.map(({ kind, center }) => {
-          const own: [string, number][] = [];
-          center.forEach((x, id) => {
-            if (x > 0) own.push([this.names[id], x]);
-          });
-          return [kind, Object.fromEntries(own.sort((a, b) => b[1] - a[1]))];
-        }),
-      ),
+      kinds: Object.fromEntries(model.kinds.map((kind, k) => [kind, Object.fromEntries(own[k].sort((a, b) => b[1] - a[1]))])),
     };
   }
 
@@ -179,37 +177,37 @@ export class ClassifierTrainer {
     const n = at.length;
     const idf = seenIn.map((d) => (d > 0 ? Math.log((n + 1) / (d + 0.5)) : 0));
 
-    const sums = new Map<string, Float64Array>();
-    for (const i of at) {
-      const d = this.docs[i];
-      let norm = 0;
-      d.ids.forEach((id, j) => (norm += (idf[id] * d.values[j]) ** 2));
-      let sum = sums.get(d.kind);
-      if (!sum) sums.set(d.kind, (sum = new Float64Array(this.names.length)));
-      if (norm > 0) for (let j = 0; j < d.ids.length; j++) sum[d.ids[j]] += (idf[d.ids[j]] * d.values[j]) / Math.sqrt(norm);
-    }
-
     const weights = new Float64Array(this.names.length).fill(-1);
     seenIn.forEach((d, id) => {
       if (this.single[id] && d > COMMON * n) weights[id] = round(idf[id], 2);
     });
-    const perKind = Math.max(MIN_FEATURES, Math.min(MAX_FEATURES, Math.floor(MAX_FEATURES_TOTAL / Math.max(1, sums.size))));
-    const kinds = [...sums].map(([kind, sum]) => {
-      const top: number[] = [];
+    const groups = positionsBy(at.map((i) => this.docs[i].kind));
+    const perKind = Math.max(MIN_FEATURES, Math.min(MAX_FEATURES, Math.floor(MAX_FEATURES_TOTAL / Math.max(1, groups.length))));
+    const centers: Compiled["centers"] = new Array(this.names.length);
+    // One array serves every kind in turn: with one each, hundreds of kinds would take gigabytes.
+    const sum = new Float64Array(this.names.length);
+    const kinds = groups.map((group, k) => {
+      const used: number[] = [];
+      for (const g of group) {
+        const { ids, values } = this.docs[at[g]];
+        let norm = 0;
+        ids.forEach((id, j) => (norm += (idf[id] * values[j]) ** 2));
+        ids.forEach((id, j) => {
+          if (sum[id] === 0) used.push(id);
+          sum[id] += (idf[id] * values[j]) / Math.sqrt(norm);
+        });
+      }
       // A pair of words seen once says more about that example than about its kind.
-      sum.forEach((x, id) => {
-        if (x > 0 && (this.single[id] || seenIn[id] > 1)) top.push(id);
-      });
-      top.sort((a, b) => sum[b] - sum[a] || a - b).length = Math.min(top.length, perKind);
+      const top = used.filter((id) => this.single[id] || seenIn[id] > 1).sort((a, b) => sum[b] - sum[a] || a - b).slice(0, perKind);
       const length = Math.sqrt(top.reduce((s, id) => s + sum[id] ** 2, 0)) || 1;
-      const center = new Float64Array(this.names.length);
       for (const id of top) {
-        center[id] = round(sum[id] / length, 3);
+        (centers[id] ??= []).push([k, round(sum[id] / length, 3)]);
         weights[id] = round(idf[id], 2);
       }
-      return { kind, center };
+      for (const id of used) sum[id] = 0;
+      return this.docs[at[group[0]]].kind;
     });
-    return { weights, unknown: weights.reduce((a, b) => Math.max(a, b), 0), kinds };
+    return { weights, unknown: weights.reduce((a, b) => Math.max(a, b), 0), kinds, centers };
   }
 
   /**
@@ -219,7 +217,7 @@ export class ClassifierTrainer {
    */
   private calibrate(at: number[], seed: number): { minScore: number; minLead: number } {
     const tries: { score: number; next: number; lead: number; right: boolean }[] = [];
-    for (const fold of stratifiedFolds(at.map((i) => this.docs[i].kind), Math.min(CALIBRATION_FOLDS, at.length), seed)) {
+    for (const fold of promptFolds(at.map((i) => this.docs[i]), CALIBRATION_FOLDS, seed)) {
       const out = new Set(fold);
       if (out.size === at.length) continue;
       const model = this.fit(at.filter((_, j) => !out.has(j)));
@@ -258,19 +256,30 @@ function quantiles(xs: number[], parts: number): number[] {
   return Array.from({ length: parts + 1 }, (_, i) => s[Math.min(s.length - 1, Math.floor((i * s.length) / parts))]);
 }
 
-/** Split positions 0..n-1 into `count` parts that each hold about the same share of every kind. */
-export function stratifiedFolds(kinds: string[], count: number, seed: number): number[][] {
-  const byKind = new Map<string, number[]>();
-  kinds.forEach((k, i) => {
-    const list = byKind.get(k);
-    if (list) list.push(i);
-    else byKind.set(k, [i]);
+/** The positions of each key, in the order the keys first appear. */
+function positionsBy(keys: string[]): number[][] {
+  const groups = new Map<string, number[]>();
+  keys.forEach((key, i) => {
+    const group = groups.get(key);
+    if (group) group.push(i);
+    else groups.set(key, [i]);
   });
+  return [...groups.values()];
+}
+
+/** Split positions 0..n-1 into at most `count` parts that each hold about the same share of every kind. */
+export function stratifiedFolds(kinds: string[], count: number, seed: number): number[][] {
   const random = mulberry32(seed);
   const folds: number[][] = Array.from({ length: count }, () => []);
   let next = 0;
-  for (const list of byKind.values()) for (const i of shuffleInPlace(random, list)) folds[next++ % count].push(i);
+  for (const group of positionsBy(kinds)) for (const i of shuffleInPlace(random, group)) folds[next++ % count].push(i);
   return folds.filter((f) => f.length);
+}
+
+/** The same for examples, where copies of a prompt stay in one part: a copy among the others would give its kind away. */
+export function promptFolds(examples: Example[], count: number, seed: number): number[][] {
+  const copies = positionsBy(examples.map((e) => e.text));
+  return stratifiedFolds(copies.map((group) => examples[group[0]].kind), count, seed).map((fold) => fold.flatMap((g) => copies[g]));
 }
 
 /** Learn to tell kinds of task apart from examples of each. */
@@ -286,15 +295,14 @@ function compile(model: ClassifierModel) {
     const names = Object.keys(model.weights);
     const index = new Map(names.map((name, i) => [name, i]));
     const weights = Float64Array.from(names, (name) => model.weights[name]);
-    const kinds = Object.entries(model.kinds).map(([kind, own]) => {
-      const center = new Float64Array(names.length);
+    const centers: Compiled["centers"] = new Array(names.length);
+    Object.values(model.kinds).forEach((own, k) => {
       for (const [name, x] of Object.entries(own)) {
         const id = index.get(name);
-        if (id !== undefined) center[id] = x;
+        if (id !== undefined) (centers[id] ??= []).push([k, x]);
       }
-      return { kind, center };
     });
-    c = { model: { weights, unknown: weights.reduce((a, b) => Math.max(a, b), 0), kinds }, index };
+    c = { model: { weights, unknown: weights.reduce((a, b) => Math.max(a, b), 0), kinds: Object.keys(model.kinds), centers }, index };
     compiled.set(model, c);
   }
   return c;

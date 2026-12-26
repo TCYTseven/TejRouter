@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { analyzeRun } from "@/lib/analysis";
 import { normalizeArms } from "@/lib/bench/arms";
 import { parseTasksFile } from "@/lib/bench/custom";
 import { runBench } from "@/lib/bench/runner";
@@ -6,7 +7,7 @@ import { SUITES } from "@/lib/bench/suites";
 import type { BenchRun, BenchRunConfig, BenchSample } from "@/lib/bench/types";
 import { mean, mulberry32, shuffleInPlace } from "@/lib/stats";
 import { classify } from "./classify";
-import { learnRoutes, LearnError } from "./learn";
+import { learnRoutes, LearnError, type LearnOptions } from "./learn";
 import { parseRoutes, routeFor } from "./routes-file";
 import { kindOf, promptText } from "./text";
 import type { RoutesFile } from "./types";
@@ -20,10 +21,10 @@ const NOUNS = ["lamp", "chair", "phone", "boots", "tent", "kettle", "piano", "cl
 
 interface FakeArm {
   target: string;
-  /** Chance of a right answer on a kind. */
-  p: (kind: string) => number;
+  /** Chance of a right answer on a kind, or on the i-th task. */
+  p: (kind: string, i: number) => number;
   costUsd?: number | null;
-  latencyMs?: number;
+  latencyMs?: number | ((kind: string, i: number, rep: number) => number);
 }
 
 /** A saved run on your own tasks whose true accuracies are known. */
@@ -39,10 +40,10 @@ function fakeRun(arms: FakeArm[], { n = 90, seed = 1, reps = 1, kinds = Object.k
     const category = kinds[i % kinds.length];
     return { id: `custom/${i}`, suiteId: "custom", category, difficulty: 0.5, prompt: `${WORDS[category] ?? `about ${category}`}: ${NOUNS[i % 11]} ${NOUNS[(i * 3 + 1) % 11]} ${i}` };
   });
-  const samples = tasks.flatMap((t) =>
+  const samples = tasks.flatMap((t, i) =>
     arms.flatMap((a, k) =>
       Array.from({ length: reps }, (_, rep) => {
-        const right = random() < a.p(t.category);
+        const right = random() < a.p(t.category, i);
         return {
           runId: "run-1",
           taskId: t.id,
@@ -52,7 +53,7 @@ function fakeRun(arms: FakeArm[], { n = 90, seed = 1, reps = 1, kinds = Object.k
           armId: full[k].id,
           providerId: full[k].providerId,
           rep,
-          result: { ok: true, costUsd: a.costUsd === undefined ? 0.001 : a.costUsd, latencyMs: a.latencyMs ?? 1000 },
+          result: { ok: true, costUsd: a.costUsd === undefined ? 0.001 : a.costUsd, latencyMs: typeof a.latencyMs === "function" ? a.latencyMs(t.category, i, rep) : (a.latencyMs ?? 1000) },
           grade: { score: right ? 1 : 0, correct: right, extracted: null, detail: "" },
         } as BenchSample;
       }),
@@ -136,7 +137,7 @@ describe("learnRoutes", () => {
     expect(routes.default.to).toBe("openrouter=small");
     expect(report.verdict[1]).toBe("Requesty · big is 10.0 points more accurate but costs 20× as much.");
     expect(() => learnRoutes(run, { maxLoss: -1 })).toThrow(LearnError);
-    expect(() => learnRoutes(run, { maxLoss: NaN })).toThrow(LearnError);
+    expect(() => learnRoutes(run, { maxLoss: NaN })).toThrow(/^maxLoss must be a share of answers from 0 to 1\. /);
   });
 
   it("says to use one model when it is the best at everything", () => {
@@ -184,6 +185,165 @@ describe("learnRoutes", () => {
     expect(learnRoutes(fakeRun(specialists, { n: 12 })).report.notes.join(" ")).toMatch(/12 tasks is not many/);
   });
 
+  it("does not split when every kind goes to the same free model", () => {
+    const free = (paid: number): FakeArm[] => [
+      { target: "openrouter=llama:free", p: () => 0.95, costUsd: 0 },
+      { target: "requesty=big", p: () => paid, costUsd: 0.002 },
+    ];
+    for (let seed = 1; seed <= 10; seed++) {
+      for (const paid of [0.75, 0.95]) {
+        const { routes, report } = learnRoutes(fakeRun(free(paid), { n: 60, seed }));
+        expect(report.strategy).toBe("single");
+        expect(routes.classifier).toBeUndefined();
+      }
+    }
+  });
+
+  it("says there is nothing to save when the one model is free", () => {
+    const { report } = learnRoutes(
+      fakeRun(
+        [
+          { target: "openrouter=llama:free", p: (_, i) => (i === 1 || i === 3 ? 0 : 1), costUsd: 0 },
+          { target: "requesty=big", p: (k, i) => (k === "sql" || i > 5 ? 1 : 0), costUsd: 0.002 },
+        ],
+        { n: 80, kinds: ["support", "sql"] },
+      ),
+      { maxLoss: 0.04 },
+    );
+    expect(report.strategy).toBe("single");
+    expect(report.verdict.at(-1)).toMatch(/^Routing by kind of task has nothing to save, because OpenRouter · llama:free already costs nothing: on prompts it had not seen it got \d+\.\d% right at \$0\.\d+ per answer\.$/);
+  });
+
+  it("measures the time saved per task, because the median of a mix jumps from one model to the other", () => {
+    // The easy kind is also quicker on the big model, so sending it to the small one saves less than the typical times suggest.
+    const arms: FakeArm[] = [
+      { target: "openrouter=fast", p: on(["easy"], 1, 0.4), latencyMs: (k, i) => (k === "easy" ? 300 : 1000) + (i % 7) },
+      { target: "requesty=big", p: () => 1, latencyMs: (k, i) => (k === "easy" ? 1500 : 3500) + (i % 7) },
+    ];
+    const learn = (easy: number) => learnRoutes(fakeRun(arms, { n: 200, kinds: Array.from({ length: 200 }, (_, i) => (i % 20 < easy ? "easy" : "hard")) }), { prefer: "speed" }).report;
+    // The median stays with the big model, although the mean falls by 12%.
+    const few = learn(6);
+    expect(few.strategy).toBe("by-kind");
+    expect(few.verdict[1]).toMatch(/and the routes take 1[12]% less time on average for about the same accuracy\.$/);
+    // The median moves to the small model and falls by 80%, although the mean falls by 27%.
+    const many = learn(11);
+    expect(many.verdict[0]).toMatch(/ in a typical \d{3} ms at /);
+    expect(many.verdict[1]).toMatch(/and the routes take 2[67]% less time on average for about the same accuracy\.$/);
+    // Below 10% it is not worth it, wherever the median is.
+    expect(learn(4).verdict.at(-1)).toMatch(/^Routing by kind of task did not pay off: .*, which takes only [78]% less time on average\.$/);
+  });
+
+  it("does not let one slow call decide which is faster", () => {
+    // Both take about a second. A single call of the 120 took a minute.
+    const arms: FakeArm[] = [
+      { target: "openrouter=a", p: () => 1, latencyMs: (kind) => (kind === "sql" ? 995 : 1000) },
+      { target: "requesty=b", p: () => 1, latencyMs: (kind, i) => (i === 7 ? 60_000 : kind === "sql" ? 1000 : 990) },
+    ];
+    const { report } = learnRoutes(fakeRun(arms, { n: 60, kinds: ["support", "sql"] }), { prefer: "speed" });
+    expect(report.strategy).toBe("single");
+    expect(report.verdict.join(" ")).toContain("about as long");
+  });
+
+  it("does not present the change in mean time as following from the typical times", () => {
+    const arms: FakeArm[] = [
+      { target: "openrouter=small", p: (kind) => (kind === "easy" ? 1 : 0), latencyMs: 300 },
+      { target: "requesty=big", p: () => 1, latencyMs: 1500 },
+    ];
+    const by = (prefer: "speed" | "cost") => learnRoutes(fakeRun(arms.map((a, i) => ({ ...a, costUsd: i ? 0.002 : 0.0001 })), { n: 200, kinds: ["easy", "hard"] }), { prefer }).report;
+    expect(by("speed").verdict[1]).toMatch(/^Always using .+ gets .+ in a typical .+, and the routes take \d+% less time on average/);
+    expect(by("cost").verdict[1]).toMatch(/^Always using .+ gets .+, so the routes cost \d+% less/);
+  });
+
+  it("does not call one of two equally accurate models the more accurate one", () => {
+    const { routes, report } = learnRoutes(
+      fakeRun([
+        { target: "openrouter=fast", p: () => 1, costUsd: 0.003, latencyMs: 200 },
+        { target: "requesty=cheap", p: () => 1, costUsd: 0.0001, latencyMs: 2000 },
+      ]),
+      { prefer: "speed" },
+    );
+    expect(routes.learned).toMatchObject({ best: { to: "openrouter=fast" } });
+    expect(report.verdict).toEqual(["Use OpenRouter · fast for everything: 100.0% right in a typical 200 ms at $0.003 per answer.", expect.stringMatching(/^It is also the right choice/)]);
+  });
+
+  it("compares the typical times when the most accurate model is slower", () => {
+    const { report } = learnRoutes(
+      fakeRun([
+        { target: "openrouter=fast", p: (_, i) => (i ? 1 : 0), latencyMs: 200 },
+        { target: "requesty=big", p: () => 1, latencyMs: 500 },
+      ]),
+      { prefer: "speed" },
+    );
+    expect(report.verdict[1]).toBe("Requesty · big is 1.1 points more accurate but typically takes 150% more time.");
+  });
+
+  it("describes a gain of less than a point as what it is", () => {
+    const learn = (n: number, a: FakeArm["p"], b: FakeArm["p"]) =>
+      learnRoutes(
+        fakeRun(
+          [
+            { target: "openrouter=a", p: a, costUsd: 0.001 },
+            { target: "requesty=b", p: b, costUsd: 0.004 },
+          ],
+          { n },
+        ),
+        { prefer: "accuracy" },
+      ).report;
+    // Large enough to show that the gain is not luck.
+    const shown = learn(1200, on(["support"], 1, 0.9), on(["support"], 0.98, 1));
+    expect(shown.strategy).toBe("by-kind");
+    expect(shown.difference!.value).toBeLessThan(0.01);
+    expect(shown.verdict[1]).toMatch(/ and are 0\.\d points more accurate\.$/);
+
+    // One more right answer out of 300 can be luck.
+    const luck = learn(300, (_, i) => ([1, 2, 4, 5].includes(i) ? 0 : 1), (_, i) => (i === 0 ? 0 : 1));
+    expect(luck.verdict).toEqual(["Use Requesty · b for everything: 99.7% right at $0.004 per answer.", expect.stringMatching(/it got 100\.0% right at \$0\.\d+ per answer, which is not clearly more accurate\.$/)]);
+  });
+
+  it("puts an end of the interval at 0 on the side of the other end", () => {
+    // The cheap model misses one of the tasks it is sent, and the routes never beat the big one.
+    const { report } = learnRoutes(
+      fakeRun([
+        { target: "openrouter=small", p: (k, i) => (k === "sql" || i === 4 || i === 6 ? 0 : 1), costUsd: 0.0001 },
+        { target: "requesty=big", p: () => 1, costUsd: 0.002 },
+      ]),
+      { maxLoss: 0.1 },
+    );
+    expect(report.strategy).toBe("by-kind");
+    expect(report.difference!.hi).toBe(0);
+    expect(report.verdict.at(-1)).toMatch(/ is likely between 0\.0 and \d\.\d points lower than that of Requesty · big\.$/);
+  });
+
+  it("says the routes scored the same only when they did", () => {
+    const arms: FakeArm[] = [
+      { target: "openrouter=a", p: on(["support"], 1, 0) },
+      { target: "requesty=b", p: on(["sql"], 1, 0) },
+      { target: "martian=half", p: () => 1 },
+    ];
+    const run = fakeRun(arms, { n: 60, kinds: ["support", "sql"] });
+    expect(learnRoutes(fakeRun(CHEAP_ON_TWO.map((a, i) => (i ? { ...a, p: () => 1 } : a)))).report.verdict.at(-1)).toBe("On the 90 tasks measured, the routes scored the same as Requesty · big on every one.");
+    for (const s of run.samples) if (s.providerId === "martian") s.grade = { ...s.grade, score: 0.6 };
+    const { report } = learnRoutes(run);
+    expect(report.strategy).toBe("by-kind");
+    expect(report.verdict.at(-1)).toBe("Measured on 60 tasks, so the accuracy of the routes is likely between 40.0 and 40.0 points higher than that of Martian · half.");
+  });
+
+  it("speaks of routers and models, not of targets, and of prompts it had not seen", () => {
+    const words = (run: BenchRun, opts?: LearnOptions) => {
+      const { verdict, notes } = learnRoutes(run, opts).report;
+      return [...verdict, ...notes].join(" ");
+    };
+    const texts = [
+      words(fakeRun(CHEAP_ON_TWO)),
+      words(fakeRun(CHEAP_ON_TWO, { n: 20 })),
+      words(fakeRun(CHEAP_ON_TWO, { kinds: ["custom"] })),
+      words(fakeRun(CHEAP_ON_TWO.map((a) => ({ ...a, costUsd: null })))),
+      words(fakeRun([{ target: "martian=mid", p: on(["sql"], 1, 0.9), costUsd: 0.0005 }, ...CHEAP_ON_TWO]), { maxLoss: 0.1 }),
+    ];
+    expect(texts.join(" ")).not.toMatch(/target|held.out/i);
+    expect(texts[0]).toMatch(/Routing by kind recognised \d+% of the prompts it had not seen, and \d+% of those as the right kind\. A prompt that is not recognised goes to the default route, Requesty · big\./);
+  });
+
   it("puts another router first among the fallbacks", () => {
     const { routes } = learnRoutes(
       fakeRun([
@@ -204,6 +364,53 @@ describe("learnRoutes", () => {
     expect(routeFor(routes, "rare")).toBeNull();
     expect(report.kinds.find((k) => k.kind === "rare")).toMatchObject({ tasks: 3, routed: false, to: routes.default.to });
     expect(report.notes).toContain("rare has fewer than 4 tasks, so its prompts go to the default route.");
+  });
+
+  it("tests every route it writes, also those of the smallest kinds", () => {
+    // Without one of its 4 tasks a kind still has to be tried on that task, or its route in the file is an untested guess.
+    const twelve = Array.from({ length: 12 }, (_, i) => String.fromCharCode(97 + i).repeat(5));
+    const kinds = [...Array.from({ length: 40 }, (_, i) => (i % 2 ? "easy" : "hard")), ...Array.from({ length: 48 }, (_, i) => twelve[i % 12])];
+    const lucky: FakeArm[] = [
+      { target: "openrouter=small", p: (k) => (k === "easy" ? 1 : k === "hard" ? 0.2 : 0.7), costUsd: 0.0001 },
+      { target: "requesty=big", p: () => 1, costUsd: 0.002 },
+    ];
+    for (let seed = 1; seed <= 10; seed++) expect(learnRoutes(fakeRun(lucky, { n: 88, kinds, seed })).report.strategy).toBe("single");
+
+    const real: FakeArm[] = [
+      { target: "openrouter=small", p: on(twelve.slice(0, 6), 1, 0), costUsd: 0.0001 },
+      { target: "requesty=big", p: () => 1, costUsd: 0.002 },
+    ];
+    expect(learnRoutes(fakeRun(real, { n: 48, kinds: twelve })).report.strategy).toBe("by-kind");
+  });
+
+  it("gives a kind with only one prompt no route, however often it is there", () => {
+    const run = fakeRun(CHEAP_ON_TWO, { n: 100 });
+    for (const t of run.tasks.slice(0, 10)) Object.assign(t, { category: "greeting", prompt: "good morning" });
+    const { routes, report } = learnRoutes(run);
+    expect(report.strategy).toBe("by-kind");
+    expect(routeFor(routes, "greeting")).toBeNull();
+    expect(report.kinds.find((k) => k.kind === "greeting")).toMatchObject({ tasks: 10, routed: false });
+    expect(report.notes).toContain("greeting has only copies of one prompt, so its prompts go to the default route.");
+  });
+
+  it("says that it did not try to split when no kind has enough tasks", () => {
+    const run = fakeRun(CHEAP_ON_TWO, { n: 60, kinds: Array.from({ length: 20 }, (_, i) => `kind ${i}`) });
+    const { report } = learnRoutes(run);
+    expect(report).toMatchObject({ strategy: "single", byKind: null });
+    expect(report.verdict.at(-1)).toBe("Routing by kind of task was not tried, because no kind has the 4 tasks and 2 different prompts that a route of its own needs. Use broader categories or more tasks.");
+  });
+
+  it("does not speak for the kinds it could not check", () => {
+    const run = fakeRun(
+      [
+        { target: "openrouter=small", p: on(["rare"], 1, 0.5), costUsd: 0.0001 },
+        { target: "requesty=big", p: on(["rare"], 0, 1), costUsd: 0.002 },
+      ],
+      { n: 43, kinds: [...Array.from({ length: 40 }, (_, i) => (i % 2 ? "support" : "sql")), "rare", "rare", "rare"] },
+    );
+    const { report } = learnRoutes(run);
+    expect(report.verdict.at(-1)).toBe("It is also the right choice for each kind of task with enough tasks to check, so there is nothing to gain from routing by kind.");
+    expect(report.notes).toContain("rare has fewer than 4 tasks, so a route of its own was not tried.");
   });
 
   it("asks for categories when every task is the same kind", () => {
@@ -242,11 +449,38 @@ describe("learnRoutes and what a run can be missing", () => {
     expect(none.report.singles.every((s) => s.costUsd === null)).toBe(true);
     expect(none.report.byKind?.costUsd ?? null).toBeNull();
     expect(none.report.verdict.join(" ")).not.toMatch(/\$|NaN|null|undefined/);
-    expect(none.report.notes).toContain("No target reported a cost, so these routes go by accuracy alone.");
+    expect(none.report.notes).toContain("No router or model reported a cost, so these routes go by accuracy alone.");
 
     // The routes use the target without a price for one kind, so what they cost is unknown too.
     const mixed = learnRoutes(fakeRun([{ ...CHEAP_ON_TWO[0], costUsd: 0.0001 }, { ...CHEAP_ON_TWO[1], costUsd: null }]));
     expect(mixed.report.byKind!.costUsd).toBeNull();
+  });
+
+  it("says that a missing price is why it cannot tell whether splitting saves anything", () => {
+    const { report } = learnRoutes(
+      fakeRun(
+        [
+          { target: "openrouter=small", p: on(["support"], 1, 0), costUsd: 0.0001 },
+          { target: "requesty=big", p: () => 1, costUsd: null },
+        ],
+        { kinds: ["support", "sql"] },
+      ),
+    );
+    expect(report.strategy).toBe("single");
+    expect(report.verdict).toEqual([
+      "Use Requesty · big for everything: 100.0% right.",
+      "Whether routing by kind of task saves anything cannot be told, because the cost of Requesty · big is not known: on prompts it had not seen it got 100.0% right.",
+    ]);
+  });
+
+  it("names only the missing prices that matter for that", () => {
+    const arms: FakeArm[] = [
+      { target: "openrouter=small", p: (kind) => (kind === "easy" ? 1 : 0), costUsd: 0.0001 },
+      { target: "requesty=big", p: () => 1, costUsd: null },
+      { target: "martian=bad", p: () => 0.1, costUsd: null },
+    ];
+    const { report } = learnRoutes(fakeRun(arms, { n: 200, kinds: ["easy", "hard"] }));
+    expect(report.verdict.join(" ")).toMatch(/cannot be told, because the cost of Requesty · big is not known/);
   });
 
   it("leaves out a target that never answered", () => {
@@ -288,9 +522,12 @@ describe("learnRoutes and what a run can be missing", () => {
   });
 
   it("explains runs it cannot learn from", () => {
-    expect(() => learnRoutes(fakeRun(two().slice(0, 1)))).toThrow(/at least two targets.*only OpenRouter · a answered/);
+    expect(() => learnRoutes(fakeRun(two().slice(0, 1)))).toThrow(
+      /^Routes need at least two routers or models to choose between, and only OpenRouter · a answered\. Run the benchmark with more, such as --routers /,
+    );
     expect(() => learnRoutes(fakeRun(two(), { n: 9 }))).toThrow(/at least 10 tasks.*this run has 9/);
     expect(() => learnRoutes(fakeRun(two(), { over: { samples: [] } }))).toThrow(LearnError);
+    expect(() => learnRoutes(fakeRun(two(), { over: { samples: [] } }))).toThrow(/, and none answered\. Run /);
   });
 
   it("needs the prompts, and takes them from the tasks file for older runs", () => {
@@ -343,6 +580,14 @@ describe("learnRoutes on benchmark runs", () => {
       const arm = run.arms.find((a) => a.label === s.label)!;
       expect(s.accuracy).toBeCloseTo(mean(run.samples.filter((x) => x.armId === arm.id).map((x) => x.grade.score)), 10);
     }
+  });
+
+  it("shows the typical time that the report on the run shows, also with repetitions", async () => {
+    const run = await bench(practice({ suiteIds: ["math", "code"], repetitions: 3 }));
+    const { report } = learnRoutes(run, { prefer: "speed" });
+    const typical = new Map(analyzeRun(run, { bootstrapIterations: 100 }).perArm.map((a) => [a.label, a.latency.p50]));
+    expect(report.singles).toHaveLength(4);
+    for (const s of report.singles) expect(s.latencyMs).toBeCloseTo(typical.get(s.label)!, 6);
   });
 
   it("does not oversell the practice routers, whose models differ by difficulty and not by kind", async () => {

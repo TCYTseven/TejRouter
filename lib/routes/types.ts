@@ -7,6 +7,9 @@ import type { ProviderId } from "@/lib/types";
 
 export const ROUTES_FILE = "tejrouter.routes.json";
 
+/** Fewer tasks than this, sent to every router, cannot be learned from. Here so that the dashboard can say so without loading `learn`. */
+export const MIN_TASKS = 10;
+
 /** A router from the registry, with a pinned model or (without one) its own choice. */
 export interface RouteTarget {
   providerId: ProviderId;
@@ -39,7 +42,7 @@ export interface StrategyResult {
 
 export type Prefer = "cost" | "speed" | "accuracy";
 
-/** Where learned routes came from and how they did on tasks held out while learning them. */
+/** Where learned routes came from and how they did. */
 export interface LearnedFrom {
   runId: string;
   runName: string;
@@ -49,7 +52,7 @@ export interface LearnedFrom {
   maxLoss: number;
   /** "by-kind" when splitting by kind of task paid off on held-out tasks, else "single". */
   strategy: "by-kind" | "single";
-  /** The chosen strategy on held-out tasks. */
+  /** How the chosen strategy did: on tasks held out while learning for "by-kind", on the whole run for "single". */
   heldOut: StrategyResult;
   /** The most accurate single target in the run, for comparison. */
   best: { to: string } & StrategyResult;

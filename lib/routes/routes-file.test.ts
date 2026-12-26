@@ -71,11 +71,11 @@ describe("parseRoutes", () => {
     ["[]", /the file must be an object/],
     [{ default: "openrouter", version: 2 }, /version must be 1, got 2/],
     [{ version: 1 }, /default is missing.*"default": "openrouter"/],
-    [{ default: "openruoter=x" }, /default is not a target.*Unknown router "openruoter"/],
+    [{ default: "openruoter=x" }, /default is not a router or model\. Unknown router "openruoter"/],
     [{ default: { fallbacks: [] } }, /default needs a "to"/],
     [{ default: "openrouter", routes: { code: 5 } }, /routes\.code must be an object, got 5/],
     [{ default: "openrouter", routes: { code: { to: ["openrouter"] } } }, /routes\.code\.to must be text/],
-    [{ default: "openrouter", routes: { code: { to: "openrouter", fallbacks: "requesty" } } }, /routes\.code\.fallbacks must be a list/],
+    [{ default: "openrouter", routes: { code: { to: "openrouter", fallbacks: "requesty" } } }, /routes\.code\.fallbacks must be a list of routers or models/],
     [{ default: "openrouter", routes: { code: { to: "openrouter", fallbacks: ["requesty", "nope"] } } }, /routes\.code\.fallbacks\[1\].*"nope"/],
     [{ default: "openrouter", routes: { code: { to: "openrouter", fallback: ["requesty"] } } }, /routes\.code has an unknown field "fallback"/],
     [{ default: "openrouter", routes: [] }, /routes must be an object/],
@@ -100,6 +100,7 @@ describe("singleRoute", () => {
 
   it("needs a target", () => {
     expect(() => singleRoute([])).toThrow(RoutesError);
+    expect(() => singleRoute([])).toThrow(/^Name at least one router or model, such as /);
     expect(() => singleRoute(["nope"])).toThrow(/Unknown router/);
   });
 });
