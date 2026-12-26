@@ -109,12 +109,17 @@ export interface AttemptRecord {
   latencyMs: number;
 }
 
-/** Task metadata without prompts, kept with each run. */
+/** What each run keeps about its tasks. */
 export interface BenchTaskMeta {
   id: string;
   suiteId: string;
   category: string;
   difficulty: number;
+  /**
+   * What the prompt says (see promptText), for tasks that are not built in, so routes can be learned
+   * from a saved run without the file its tasks came from. Missing on older runs.
+   */
+  prompt?: string;
 }
 
 export interface BenchRun {

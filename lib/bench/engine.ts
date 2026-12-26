@@ -1,8 +1,9 @@
 import type { CallOptions } from "@/lib/providers/openai";
 import { getProviderSpec } from "@/lib/providers/registry";
+import { promptText } from "@/lib/routes/text";
 import type { ChatRequest, ChatResult } from "@/lib/types";
 import { normalizeArms } from "./arms";
-import { getSuite } from "./suites";
+import { getSuite, getTask } from "./suites";
 import { hash32, rng, shuffle } from "./suites/util";
 import type { AttemptRecord, BenchArm, BenchEvent, BenchRun, BenchRunConfig, BenchSample, BenchSuite, BenchTask, GradeResult } from "./types";
 
@@ -318,7 +319,13 @@ export async function runBenchWith(
     finishedAt: null,
     config: plan.config,
     arms: plan.arms,
-    tasks: plan.tasks.map((t) => ({ id: t.id, suiteId: t.suiteId, category: t.category, difficulty: t.difficulty })),
+    tasks: plan.tasks.map((t) => ({
+      id: t.id,
+      suiteId: t.suiteId,
+      category: t.category,
+      difficulty: t.difficulty,
+      ...(getTask(t.id) === t ? {} : { prompt: promptText(t.messages) }),
+    })),
     samples: [],
   };
   const { samples: _omit, ...head } = run;
