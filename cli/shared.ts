@@ -31,6 +31,15 @@ export const OPTIONS = {
   csv: { type: "string" },
   json: { type: "boolean" },
   limit: { type: "string" },
+  routes: { type: "string" },
+  prefer: { type: "string" },
+  "max-loss": { type: "string" },
+  port: { type: "string" },
+  host: { type: "string" },
+  timeout: { type: "string" },
+  record: { type: "boolean" },
+  days: { type: "string" },
+  reference: { type: "string" },
   test: { type: "boolean" },
   help: { type: "boolean", short: "h" },
   version: { type: "boolean", short: "v" },
@@ -60,13 +69,21 @@ export function fraction(flags: Flags, name: "fail-under"): number | undefined {
 }
 
 /** A drop is always in points: "1" is one point, not 100%, so a small limit is not read as a share. */
-export function points(flags: Flags, name: "max-drop"): number | undefined {
+export function points(flags: Flags, name: "max-drop" | "max-loss"): number | undefined {
   const raw = flags[name];
   if (raw === undefined) return undefined;
   const text = raw.trim().replace(/%$/, "");
   const n = Number(text);
   if (!text || !Number.isFinite(n) || n < 0 || n > 100) throw new UsageError(`--${name} must be a number of points from 0 to 100, got "${raw}".`);
   return n / 100;
+}
+
+export async function readTasks(file: string): Promise<string> {
+  try {
+    return await fs.readFile(file, "utf8");
+  } catch {
+    throw new UsageError(`Could not read the tasks file ${file}.`);
+  }
 }
 
 export async function resolveRun(ref: string): Promise<BenchRun> {

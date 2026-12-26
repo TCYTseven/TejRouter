@@ -9,6 +9,7 @@ import { listRuns, saveRun } from "@/lib/bench/store";
 import { SUITES } from "@/lib/bench/suites";
 import { HARD_MIN_DIFFICULTY, type BenchRun, type BenchRunConfig, type BenchSuite } from "@/lib/bench/types";
 import { callChat } from "@/lib/providers/client";
+import { LearnError, RoutesError, ROUTES_FILE } from "@/lib/routes";
 import { getProviderSpec } from "@/lib/providers/registry";
 import { providerStatuses } from "@/lib/providers/server";
 import { ms, pct, usd } from "@/components/report/format";
@@ -16,19 +17,23 @@ import pkg from "../package.json";
 import { renderCsv } from "./csv";
 import { findMisses } from "./failures";
 import { ENV_FILE, TASKS_FILE, init } from "./init";
+import { learn } from "./learn";
 import { renderMarkdown, renderText, style, textTable } from "./render";
-import { UsageError, OPTIONS, colorOn, fraction, list, number, parseArms, points, resolveRun, type Flags } from "./shared";
+import { UsageError, OPTIONS, colorOn, fraction, list, number, parseArms, points, readTasks, resolveRun, type Flags } from "./shared";
+import { DEFAULT_PORT, route, serve } from "./serve";
 import { checkGate, summarize, type Gate, type GateOptions } from "./summary";
+import { collect, usage } from "./traffic";
 
 /**
  * The tejrouter command. It runs the same engine, graders and statistics as the web app,
- * with keys from .env.local, and prints a verdict instead of opening a dashboard.
+ * with keys from .env.local, prints a verdict instead of opening a dashboard, and can put the
+ * result to work: learn routes from a run, then serve them.
  * Exit codes: 0 done, 1 a check failed or the run hit --max-spend, 2 the command or its input was wrong.
  */
 
-const HELP = `tejrouter ${pkg.version}: benchmark LLM routers from the terminal
+const HELP = `tejrouter ${pkg.version}: benchmark LLM routers, then route with what you learned
 
-Usage
+Benchmark
   tejrouter init                    Write a starter prompts.jsonl and .env.local here
   tejrouter bench [options]         Run a benchmark and print which router to use
   tejrouter report [run]            Print the report for a saved run (default: latest)
@@ -37,6 +42,13 @@ Usage
   tejrouter routers [--test]        List routers and whether each has a key
   tejrouter suites                  List the built-in task sets
   tejrouter runs                    List saved runs
+
+Route
+  tejrouter learn [run]             Write ${ROUTES_FILE}: the cheapest model that holds up for each kind of task
+  tejrouter serve [options]         Start an OpenAI-compatible endpoint that follows the routes
+  tejrouter route <prompt>          Show where a prompt would go and why, without sending it
+  tejrouter usage                   What the traffic through serve cost, by kind of task and by model
+  tejrouter collect                 Turn recorded traffic into a tasks file for bench
 
 Bench options
   --routers <list>     Routers to compare, comma separated. Add =model to pin a model:
@@ -55,6 +67,29 @@ Bench options
   --name <text>        Name for the run
   --max-spend <usd>    Stop the run once the routers have reported this much cost, e.g. 0.50
   --dry-run            Show the tasks, routers and number of calls, then stop without calling
+
+Learn options
+  --prefer <what>      cost (default), speed or accuracy
+  --max-loss <points>  Accuracy to give up for a cheaper or faster model, at most (default 2)
+  --tasks <file>       The tasks file, for runs saved before prompts were kept with them
+  --out <file>         Where to write the routes (default ${ROUTES_FILE})
+
+Serve options
+  --routes <file>      Routes to follow (default ${ROUTES_FILE} when it exists)
+  --routers <list>     No routes file: send everything to the first router and fail over to the rest
+  --port <n>           Port (default ${DEFAULT_PORT})
+  --host <address>     Address to listen on (default 127.0.0.1; others need TEJROUTER_SERVE_KEY)
+  --timeout <seconds>  Move on when a router stays silent this long (default 120)
+  --max-spend <usd>    Refuse requests once this session has cost this much
+  --record             Keep prompts and replies in the log, for collect
+
+Usage and collect options
+  --days <n>           How far back to look (default 30)
+  --reference <router=model>
+                       usage: compare the cost with this model's list price
+                       collect: let this model write the expected answers
+  --limit <n>          collect: tasks to keep (default 50)
+  --out <file>         collect: where to write the tasks (default traffic.jsonl)
 
 Checks (exit code 1 when one fails; work with bench, report and compare)
   --baseline <run>     Compare with an earlier run and fail on a clear accuracy drop
@@ -122,6 +157,7 @@ async function finish(run: BenchRun, flags: Flags, baseline: BenchRun | null, sa
     console.log(renderText({ summary, drift, gate }, style(colorOn(process.stdout))));
     const files = [savedTo && `Run saved to ${savedTo}`, flags.md && `Report written to ${flags.md}`, flags.out && `Run written to ${flags.out}`, flags.csv && `Calls written to ${flags.csv}`].filter(Boolean);
     if (files.length) console.log(`\n${files.join("\n")}`);
+    if (savedTo && !run.aborted && run.arms.length > 1 && !gate) console.log("\nNext: `tejrouter learn` turns this run into routes your app can use.");
   }
   return gate && !gate.passed ? 1 : 0;
 }
@@ -174,15 +210,7 @@ async function bench(flags: Flags): Promise<number> {
   gateOptions(flags, Boolean(flags.baseline)); // reject a bad check before spending anything
   const budget = number(flags, "max-spend", { min: 0 });
   let custom: BenchSuite | null = null;
-  if (flags.tasks) {
-    let text: string;
-    try {
-      text = await fs.readFile(flags.tasks, "utf8");
-    } catch {
-      throw new UsageError(`Could not read the tasks file ${flags.tasks}.`);
-    }
-    custom = parseTasksFile(text, path.basename(flags.tasks));
-  }
+  if (flags.tasks) custom = parseTasksFile(await readTasks(flags.tasks), path.basename(flags.tasks));
 
   const presetName = flags.preset ?? (custom ? "standard" : "quick");
   const preset = PRESETS[presetName];
@@ -433,6 +461,16 @@ export async function main(argv: string[]): Promise<number> {
         return await compare(flags, rest);
       case "failures":
         return await failures(flags, rest);
+      case "learn":
+        return await learn(flags, rest);
+      case "route":
+        return await route(flags, rest);
+      case "serve":
+        return await serve(flags);
+      case "usage":
+        return await usage(flags);
+      case "collect":
+        return await collect(flags);
       case "routers":
         return await routers(flags);
       case "suites":
@@ -443,8 +481,8 @@ export async function main(argv: string[]): Promise<number> {
         throw new UsageError(`Unknown command "${command}". Run \`tejrouter --help\`.`);
     }
   } catch (e) {
-    if (e instanceof UsageError || e instanceof BenchConfigError || e instanceof TasksFileError) {
-      console.error(e.message);
+    if ([UsageError, BenchConfigError, TasksFileError, LearnError, RoutesError].some((kind) => e instanceof kind)) {
+      console.error((e as Error).message);
       return 2;
     }
     throw e;
