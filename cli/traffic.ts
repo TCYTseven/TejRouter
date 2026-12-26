@@ -1,7 +1,7 @@
-import { existsSync, promises as fs } from "node:fs";
+import { existsSync } from "node:fs";
 import { parseTasksFile } from "@/lib/bench/custom";
 import { grade } from "@/lib/bench/graders";
-import { collectTasks, gradeableAnswer, toJsonl, type CollectedTask } from "@/lib/gateway/collect";
+import { collectTasks, gradeableAnswer, tellLabelsApart, toJsonl, type Answered, type CollectedTask, type Label } from "@/lib/gateway/collect";
 import { readTraffic, trafficDir } from "@/lib/gateway/log";
 import { summarizeUsage, type CostSum, type UsageReport } from "@/lib/gateway/usage";
 import { callChat } from "@/lib/providers/client";
@@ -9,7 +9,7 @@ import { formatTarget, parseTarget, ROUTES_FILE } from "@/lib/routes";
 import { ms, usd } from "@/components/report/format";
 import { style, textTable, type Style } from "./render";
 import { missingFor, readRoutes } from "./serve";
-import { colorOn, number, UsageError, type Flags } from "./shared";
+import { checkNewFile, colorOn, noArguments, number, stopOnInterrupt, UsageError, writeTo, type Flags } from "./shared";
 
 /** What to do with the traffic `tejrouter serve` logged: see what it cost, and turn it into a benchmark. */
 
@@ -41,7 +41,7 @@ function renderUsage(u: UsageReport, days: number, st: Style, asked?: string): s
   ];
   if (u.rescued) out.push(`${requests(u.rescued)} got an answer from a fallback after the first choice failed.`);
   const lost = [
-    [u.unanswered, "no target answered"],
+    [u.unanswered, "no router answered"],
     [u.brokenOff, "the reply broke off"],
     [u.rejected, "the request was refused"],
     [u.cancelled, "the caller hung up"],
@@ -55,7 +55,7 @@ function renderUsage(u: UsageReport, days: number, st: Style, asked?: string): s
     out.push(
       "",
       textTable(
-        ["Target", "Replies", "Failures", "Cost", "Typical time"],
+        ["Router or model", "Replies", "Failures", "Cost", "Typical time"],
         u.byTarget.map((t) => [t.target, t.requests.toLocaleString("en-US"), t.failures.toLocaleString("en-US"), cost(t.cost), ms(t.medianLatencyMs)]),
         ["left", "right", "right", "right", "right"],
       ),
@@ -81,9 +81,20 @@ function referenceOf(flags: Flags): string | undefined {
   return flags.reference === undefined ? undefined : formatTarget(parseTarget(flags.reference));
 }
 
-export async function usage(flags: Flags): Promise<number> {
-  // Without --reference, compare with the most accurate target of the benchmark the routes came from.
-  const reference = referenceOf(flags) ?? (existsSync(ROUTES_FILE) ? (await readRoutes(ROUTES_FILE)).learned?.best.to : undefined);
+/** The most accurate target of the benchmark the routes here came from. Only for comparison, so a broken file is no reason to stop. */
+async function bestOfRoutes(): Promise<string | undefined> {
+  if (!existsSync(ROUTES_FILE)) return undefined;
+  try {
+    return (await readRoutes(ROUTES_FILE)).learned?.best.to;
+  } catch (e) {
+    console.error(`No comparison with the most accurate model of your benchmark: ${e instanceof Error ? e.message : String(e)}`);
+    return undefined;
+  }
+}
+
+export async function usage(flags: Flags, positionals: string[]): Promise<number> {
+  noArguments("usage", positionals, "To look further back, use --days <n>.");
+  const reference = referenceOf(flags) ?? (await bestOfRoutes());
   const { records, days } = await load(flags);
   const report = summarizeUsage(records, reference ? { reference } : {});
   if (flags.json) console.log(JSON.stringify(report, null, 2));
@@ -91,18 +102,31 @@ export async function usage(flags: Flags): Promise<number> {
   return 0;
 }
 
+interface ReferenceAnswers {
+  tasks: CollectedTask[];
+  /** How many of them the app got the same answer to. */
+  agreed: number;
+  /** Prompts that were sent and gave no answer that can be checked. */
+  withoutAnswer: number;
+  spentUsd: number;
+  /** Why the rest was not sent. */
+  stopped: "max-spend" | "interrupted" | null;
+}
+
 /** Ask a stronger model for the expected answers, and count how often it agrees with what the app got. */
-async function answerWith(reference: string, tasks: CollectedTask[], maxSpend: number | undefined): Promise<{ tasks: CollectedTask[]; agreed: number; dropped: number; spentUsd: number; stopped: boolean }> {
+async function answerWith(reference: string, tasks: CollectedTask[], labels: Label[], maxSpend: number | undefined): Promise<ReferenceAnswers> {
   const { providerId, model } = parseTarget(reference);
   const benchTasks = parseTasksFile(toJsonl(tasks)).tasks;
-  const out: (CollectedTask | null)[] = tasks.map(() => null);
+  const out: (Answered | null)[] = tasks.map(() => null);
   let agreed = 0;
   let asked = 0;
   let spentUsd = 0;
   let next = 0;
-  const stopped = () => maxSpend != null && spentUsd >= maxSpend;
+  const stop = new AbortController();
+  const ctrlC = stopOnInterrupt(stop);
+  const overBudget = () => maxSpend != null && spentUsd >= maxSpend;
   const worker = async () => {
-    while (next < tasks.length && !stopped()) {
+    while (next < tasks.length && !overBudget() && !stop.signal.aborted) {
       const i = next++;
       const { messages } = benchTasks[i];
       const r = await callChat({ providerId, ...(model ? { model } : {}), messages, temperature: 0, maxTokens: 1024 });
@@ -118,16 +142,22 @@ async function answerWith(reference: string, tasks: CollectedTask[], maxSpend: n
       const { expected: _e, grader: _g, ...task } = tasks[i];
       void _e;
       void _g;
-      out[i] = { ...task, ...answer };
+      out[i] = { task: { ...task, ...answer }, reply: r.text };
     }
   };
   await Promise.all(Array.from({ length: 4 }, worker));
-  const kept = out.filter((t): t is CollectedTask => t !== null);
-  return { tasks: kept, agreed, dropped: asked - kept.length, spentUsd, stopped: stopped() && asked < tasks.length };
+  ctrlC.release();
+  const answered = out.filter((a) => a !== null);
+  const kept = answered.map((a) => a.task);
+  // The app may have seen a label that the reference never used, and the other way round.
+  tellLabelsApart(answered, [...labels, ...kept.map(({ id, category, expected }) => ({ id, category, expected, by: reference }))]);
+  const stopped = asked === tasks.length ? null : ctrlC.interrupted ? "interrupted" : "max-spend";
+  return { tasks: kept, agreed, withoutAnswer: asked - kept.length, spentUsd, stopped };
 }
 
 /** Turn recorded traffic into a tasks file, so the next benchmark is on your own prompts. */
-export async function collect(flags: Flags): Promise<number> {
+export async function collect(flags: Flags, positionals: string[]): Promise<number> {
+  noArguments("collect", positionals, "To name the file to write, use --out <file>.");
   const file = flags.out ?? COLLECTED_FILE;
   if (existsSync(file)) throw new UsageError(`${file} already exists, and you may have corrected answers in it. Pick another name with --out.`);
   const limit = number(flags, "limit", { int: true, min: 1 });
@@ -138,33 +168,51 @@ export async function collect(flags: Flags): Promise<number> {
     if (problem) throw new UsageError(`${reference} ${problem}.`);
   }
   const { records, days } = await load(flags);
+  const { tasks: found, labels, skipped } = collectTasks(records, limit != null ? { limit } : {});
+  let answers: ReferenceAnswers | null = null;
+  if (found.length && reference) {
+    await checkNewFile(file);
+    console.error(`Asking ${reference} for the answer to ${found.length} prompt${found.length === 1 ? "" : "s"}.`);
+    answers = await answerWith(reference, found, labels, maxSpend);
+  }
+  const tasks = answers?.tasks ?? found;
+  // Real prompts, so only for the user's own eyes.
+  if (tasks.length) await writeTo(file, toJsonl(tasks), 0o600);
+  const code = answers?.stopped === "interrupted" ? 130 : tasks.length ? 0 : 1;
+  const kinds = [...new Set(tasks.map((t) => t.category))];
+
+  if (flags.json) {
+    if (!records.length) console.error(nothing(days));
+    const summary = {
+      savedTo: tasks.length ? file : null,
+      tasks: tasks.length,
+      kinds: kinds.map((kind) => ({ kind, tasks: tasks.filter((t) => t.category === kind).length })),
+      skipped,
+      reference: answers && { target: reference, agreed: answers.agreed, withoutAnswer: answers.withoutAnswer, spentUsd: answers.spentUsd, stopped: answers.stopped },
+    };
+    console.log(JSON.stringify(summary, null, 2));
+    return code;
+  }
   if (!records.length) {
     console.log(nothing(days));
-    return 1;
+    return code;
   }
-  const found = collectTasks(records, limit != null ? { limit } : {});
-  let { tasks } = found;
   const lines: string[] = [];
-  if (tasks.length && reference) {
-    console.error(`Asking ${reference} for the answer to ${tasks.length} prompt${tasks.length === 1 ? "" : "s"}.`);
-    const r = await answerWith(reference, tasks, maxSpend);
-    tasks = r.tasks;
-    if (tasks.length) lines.push(`${reference} gave the same answer your app got on ${r.agreed} of ${tasks.length} (cost ${usd(r.spentUsd)}).`);
-    if (r.dropped) lines.push(`${r.dropped} left out: ${reference} gave no answer that can be checked.`);
-    if (r.stopped) lines.push(`Stopped at the --max-spend limit of ${usd(maxSpend)}.`);
+  if (answers) {
+    if (tasks.length) lines.push(`${reference} gave the same answer your app got on ${answers.agreed} of ${tasks.length} (cost ${usd(answers.spentUsd)}).`);
+    if (answers.withoutAnswer) lines.push(`${answers.withoutAnswer} left out: ${reference} gave no answer that can be checked.`);
+    if (answers.stopped === "max-spend") lines.push(`Stopped at the --max-spend limit of ${usd(maxSpend)}.`);
+    if (answers.stopped === "interrupted") lines.push(`Stopped by Ctrl-C after ${tasks.length + answers.withoutAnswer} of ${found.length} prompts.`);
   }
-  const skipped = found.skipped.filter((s) => s.count > 0).map((s) => `  ${s.count}  ${s.reason}`);
+  if (skipped.length) lines.push("Left out:", ...skipped.map((s) => `  ${s.count}  ${s.reason}`));
   if (!tasks.length) {
-    console.log(["No request can be turned into a task.", ...lines, ...(skipped.length ? ["Left out:", ...skipped] : [])].join("\n"));
-    return 1;
+    console.log(["No request can be turned into a task.", ...lines].join("\n"));
+    return code;
   }
-  await fs.writeFile(file, toJsonl(tasks), { encoding: "utf8", mode: 0o600 });
-  const kinds = [...new Set(tasks.map((t) => t.category))];
   console.log(
     [
       `Wrote ${tasks.length} task${tasks.length === 1 ? "" : "s"} to ${file} (${kinds.join(", ")}).`,
       ...lines,
-      ...(skipped.length ? ["Left out:", ...skipped] : []),
       "",
       reference
         ? `The expected answers are what ${reference} replied. Read them before you trust a score based on them.`
@@ -172,5 +220,5 @@ export async function collect(flags: Flags): Promise<number> {
       `The file holds real prompts, so keep it out of git if they are private. Next: tejrouter bench --tasks ${file}`,
     ].join("\n"),
   );
-  return 0;
+  return code;
 }

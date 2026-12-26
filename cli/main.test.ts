@@ -198,6 +198,26 @@ describe("tejrouter bench", () => {
     expect(page).toContain("Check failed");
   });
 
+  it("points to learn only when learn can use the run", async () => {
+    const hint = "Next: `tejrouter learn` turns this run into routes your app can use.";
+    const few = await tejrouter(...quick);
+    expect(few.out).not.toContain(hint);
+    expect(few.out).toContain("`tejrouter learn` needs at least 10 tasks, and this run has 8.");
+    const enough = ["bench", "--suites", "trivial,math", "--max-tasks", "5", "--seed", "5"];
+    expect((await tejrouter(...enough, ...SIMS)).out).toContain(hint);
+    expect((await tejrouter(...enough, "--routers", "sim-greedy")).out).not.toContain("tejrouter learn");
+
+    // One of the two routers turns every call down, so there is nothing to choose between.
+    vi.stubGlobal("fetch", async () => new Response('{"error": {"message": "invalid key"}}', { status: 401, headers: { "content-type": "application/json" } }));
+    Object.assign(process.env, { CUSTOM_ROUTER_API_KEY: "k", CUSTOM_ROUTER_BASE_URL: "https://router.test/v1", CUSTOM_ROUTER_MODEL: "some/model" });
+    try {
+      expect((await tejrouter(...enough, "--routers", "sim-greedy,custom")).out).not.toContain("tejrouter learn");
+    } finally {
+      vi.unstubAllGlobals();
+      for (const k of ["CUSTOM_ROUTER_API_KEY", "CUSTOM_ROUTER_BASE_URL", "CUSTOM_ROUTER_MODEL"]) delete process.env[k];
+    }
+  });
+
   it("refuses a file that is not a run", async () => {
     writeFileSync(file("other.json"), '{"hello": 1}');
     expect(await tejrouter("report", file("other.json"))).toMatchObject({ code: 2, err: expect.stringContaining("is not a saved run") });

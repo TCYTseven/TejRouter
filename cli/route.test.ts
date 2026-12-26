@@ -1,10 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { parseTasksFile } from "@/lib/bench/custom";
+import { grade } from "@/lib/bench/graders";
 import type { TrafficRecord } from "@/lib/gateway/types";
 import { parseRoutes } from "@/lib/routes";
-import { completion, sendJson, startUpstream, type Upstream } from "@/test/upstream";
+import { completion, sendJson, sleep, startUpstream, type Upstream } from "@/test/upstream";
 import { main } from "./main";
 import { requestLine, startServer, usableRoutes } from "./serve";
 
@@ -49,13 +51,35 @@ afterAll(async () => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-async function tejrouter(...argv: string[]) {
+/** Start a command and see what it prints while it runs. */
+function start(...argv: string[]) {
   const out: string[] = [];
   const err: string[] = [];
   vi.spyOn(console, "log").mockImplementation((...a) => void out.push(a.join(" ")));
   vi.spyOn(console, "error").mockImplementation((...a) => void err.push(a.join(" ")));
-  const code = await main(argv);
-  return { code, out: out.join("\n"), err: err.join("\n") };
+  return { out, err, code: main(argv) };
+}
+
+async function tejrouter(...argv: string[]) {
+  const { out, err, code } = start(...argv);
+  return { code: await code, out: out.join("\n"), err: err.join("\n") };
+}
+
+/** In a directory of its own, for the files a command looks for or writes where it runs. */
+async function inDir<T>(name: string, work: () => Promise<T>): Promise<T> {
+  const before = process.cwd();
+  mkdirSync(file(name), { recursive: true });
+  process.chdir(file(name));
+  try {
+    return await work();
+  } finally {
+    process.chdir(before);
+  }
+}
+
+async function until(done: () => boolean) {
+  for (let i = 0; i < 400 && !done(); i++) await sleep(10);
+  expect(done()).toBe(true);
 }
 
 const ask = (url: string, content: string, model = "tejrouter/auto", headers: Record<string, string> = {}) =>
@@ -72,6 +96,7 @@ describe("from a run to routes", () => {
     expect(r.out).toMatch(/Routing by kind of task got 100\.0% right at \$0\.0105 per answer on prompts it had not seen\./);
     expect(r.out).toContain("cost 48% less");
     expect(r.out).toMatch(/support\s+30\s+openrouter=small\s+100%/);
+    expect(r.out).toContain("60 tasks, 2 routers or models");
     expect(r.out).toContain(`tejrouter serve --routes ${file("routes.json")}`);
     const routes = parseRoutes(readFileSync(file("routes.json"), "utf8"));
     expect(routes.routes.support.to).toBe("openrouter=small");
@@ -82,6 +107,49 @@ describe("from a run to routes", () => {
     const json = JSON.parse((await tejrouter("learn", file("run.json"), "--out", file("routes.json"), "--json")).out);
     expect(json).toMatchObject({ strategy: "by-kind", savedTo: file("routes.json"), tasks: 60 });
     expect((await tejrouter("learn", file("run.json"), "--out", file("routes.json"))).out).toContain(`Routes replaced in ${file("routes.json")}`);
+  });
+
+  it("keeps the routes it replaces when they are different, and says where", async () => {
+    const at = file("kept.json");
+    await tejrouter("learn", file("run.json"), "--out", at);
+    // The same routes again: nothing would be lost.
+    await tejrouter("learn", file("run.json"), "--out", at);
+    expect(existsSync(`${at}.bak`)).toBe(false);
+
+    const edited = { ...JSON.parse(readFileSync(at, "utf8")), default: { to: "openrouter=small", fallbacks: [] } };
+    writeFileSync(at, JSON.stringify(edited));
+    expect((await tejrouter("learn", file("run.json"), "--out", at)).out).toContain(`Routes replaced in ${at}. The ones that were there are now in ${at}.bak.`);
+    expect(JSON.parse(readFileSync(`${at}.bak`, "utf8"))).toEqual(edited);
+    expect(parseRoutes(readFileSync(at, "utf8")).default.to).toBe("openrouter=large");
+
+    const json = await tejrouter("learn", file("run.json"), "--out", at, "--prefer", "accuracy", "--json");
+    expect(JSON.parse(json.out)).toMatchObject({ savedTo: at });
+    expect(json.err).toContain(`${at}.bak`);
+  });
+
+  it("does not replace a file it did not write", async () => {
+    for (const [name, text] of [["hand.json", '{"default": "openrouter=large", "routes": {"support": "openrouter=small"}}'], ["broken.json", '{"default": "openrouter=large",']]) {
+      writeFileSync(file(name), text);
+      const r = await tejrouter("learn", file("run.json"), "--out", file(name));
+      expect(r).toMatchObject({ code: 2, out: "", err: expect.stringContaining("--out") });
+      expect(readFileSync(file(name), "utf8")).toBe(text);
+      expect(existsSync(file(`${name}.bak`))).toBe(false);
+    }
+  });
+
+  it("reads its own file with a byte order mark, and says when one is not valid JSON", async () => {
+    const at = file("bom.json");
+    await tejrouter("learn", file("run.json"), "--out", at);
+    writeFileSync(at, `\uFEFF${readFileSync(at, "utf8")}`);
+    expect((await tejrouter("learn", file("run.json"), "--out", at)).out).toContain(`Routes replaced in ${at}`);
+    writeFileSync(at, readFileSync(at, "utf8").replace("{", "{,"));
+    expect(await tejrouter("learn", file("run.json"), "--out", at)).toMatchObject({ code: 2, err: expect.stringMatching(/bom\.json is not valid JSON, so it was left as it is\./) });
+  });
+
+  it("makes the directory of --out, and explains a file it cannot write", async () => {
+    expect((await tejrouter("learn", file("run.json"), "--out", file("new/dir/routes.json"))).code).toBe(0);
+    expect(existsSync(file("new/dir/routes.json"))).toBe(true);
+    expect(await tejrouter("learn", file("run.json"), "--out", path.join(file("run.json"), "routes.json"))).toMatchObject({ code: 2, err: expect.stringContaining("Could not write") });
   });
 
   it("learns from a run saved before prompts were kept, given the tasks file", async () => {
@@ -108,6 +176,26 @@ describe("from a run to routes", () => {
     expect(good.seen).toHaveLength(before);
     expect(await tejrouter("route", "--routes", file("routes.json"))).toMatchObject({ code: 2 });
     expect(await tejrouter("route", "hi", "--routes", file("nope.json"))).toMatchObject({ code: 2, err: expect.stringContaining("Could not read the routes file") });
+  });
+
+  it("says that the kind has to be named when the routes have no classifier", async () => {
+    writeFileSync(file("named.json"), '{"default": "openrouter=large", "routes": {"support": "openrouter=small", "sql": "openrouter=large"}}');
+    const named = await tejrouter("route", "refund please", "--routes", file("named.json"));
+    expect(named.out).toContain("These routes have no classifier, so the kind is only known when your app names it, such as tejrouter/support. This goes to the default: openrouter=large.");
+    writeFileSync(file("one.json"), '{"default": "openrouter=large"}');
+    expect((await tejrouter("route", "refund please", "--routes", file("one.json"))).out).toContain("These routes do not split by kind of task, so it goes to the default: openrouter=large.");
+  });
+
+  it("shows where serve would send a prompt from here, not a router without a key", async () => {
+    writeFileSync(file("partly.json"), '{"default": {"to": "martian=x", "fallbacks": ["openrouter=large"]}}');
+    const r = await tejrouter("route", "hi", "--routes", file("partly.json"));
+    expect(r.out).toContain("so it goes to the default: openrouter=large.");
+    expect(r.err).toContain("martian=x needs MARTIAN_API_KEY in .env.local");
+
+    writeFileSync(file("none.json"), '{"default": "martian=x"}');
+    const none = await tejrouter("route", "hi", "--routes", file("none.json"), "--json");
+    expect(none).toMatchObject({ code: 0, err: expect.stringContaining("as written") });
+    expect(JSON.parse(none.out)).toMatchObject({ to: "martian=x" });
   });
 });
 
@@ -149,6 +237,7 @@ describe("serve, usage and collect", () => {
     expect(r.out).toContain("4 requests in the last 30 days: $0.0410");
     expect(r.out).toContain("1 request got an answer from a fallback after the first choice failed.");
     expect(r.out).toContain("the request was refused (1)");
+    expect(r.out).toMatch(/Router or model\s+Replies/);
     expect(r.out).toMatch(/openrouter=large\s+2\s+0\s+\$0\.0400/);
     expect(r.out).toMatch(/requesty=any\s+0\s+1/);
     expect(JSON.parse((await tejrouter("usage", "--json")).out)).toMatchObject({ requests: 4, answered: 3, rescued: 1 });
@@ -165,6 +254,42 @@ describe("serve, usage and collect", () => {
     expect(await tejrouter("collect", "--out", file("traffic.jsonl"))).toMatchObject({ code: 2, err: expect.stringContaining("already exists") });
   });
 
+  it("compares with nothing when the routes file here cannot be read", async () => {
+    await inDir("broken", async () => {
+      writeFileSync("tejrouter.routes.json", '{"default": openrouter}');
+      const r = await tejrouter("usage");
+      expect(r).toMatchObject({ code: 0, out: expect.stringContaining("4 requests in the last 30 days") });
+      expect(r.err).toMatch(/tejrouter\.routes\.json is not valid JSON/);
+      expect(r.err.split("\n")).toHaveLength(1);
+      expect((await tejrouter("usage", "--reference", "openrouter=openai/gpt-4o")).err).toBe("");
+    });
+  });
+
+  it("prints what it collected as one JSON object", async () => {
+    const r = await tejrouter("collect", "--out", file("json/traffic.jsonl"), "--json");
+    expect(r).toMatchObject({ code: 0, err: "" });
+    expect(JSON.parse(r.out)).toEqual({
+      savedTo: file("json/traffic.jsonl"),
+      tasks: 3,
+      kinds: expect.arrayContaining([{ kind: "support", tasks: 1 }, { kind: "sql", tasks: 1 }, { kind: "unsorted", tasks: 1 }]),
+      skipped: [{ reason: "the request failed or was cancelled", count: 1 }],
+      reference: null,
+    });
+    const asked = await tejrouter("collect", "--out", file("json/asked.jsonl"), "--reference", "openrouter=large", "--json");
+    expect(asked.err).toContain("Asking openrouter=large");
+    expect(JSON.parse(asked.out).reference).toEqual({ target: "openrouter=large", agreed: 3, withoutAnswer: 0, spentUsd: expect.closeTo(0.06, 9), stopped: null });
+    const none = await tejrouter("collect", "--out", file("json/none.jsonl"), "--days", "0", "--json");
+    expect(none).toMatchObject({ code: 1, err: expect.stringContaining("No requests") });
+    expect(JSON.parse(none.out)).toMatchObject({ savedTo: null, tasks: 0 });
+  });
+
+  it("rejects arguments and options the command would ignore", async () => {
+    expect(await tejrouter("serve", "my-routes.json")).toMatchObject({ code: 2, err: expect.stringContaining("--routes my-routes.json") });
+    expect(await tejrouter("serve", "--json")).toMatchObject({ code: 2, err: expect.stringContaining("--json") });
+    expect(await tejrouter("usage", "7")).toMatchObject({ code: 2, err: expect.stringContaining('usage takes no arguments, got "7"') });
+    expect(await tejrouter("collect", "tasks.jsonl")).toMatchObject({ code: 2, err: expect.stringContaining("--out") });
+  });
+
   it("lets a reference model write the expected answers", async () => {
     const r = await tejrouter("collect", "--out", file("checked.jsonl"), "--reference", "openrouter=large");
     expect(r.out).toContain("openrouter=large gave the same answer your app got on 3 of 3 (cost $0.0600).");
@@ -172,6 +297,107 @@ describe("serve, usage and collect", () => {
     expect(await tejrouter("collect", "--out", file("y.jsonl"), "--reference", "martian=x")).toMatchObject({ code: 2, err: expect.stringContaining("needs MARTIAN_API_KEY in .env.local") });
     const capped = await tejrouter("collect", "--out", file("capped.jsonl"), "--reference", "openrouter=large", "--max-spend", "0");
     expect(capped).toMatchObject({ code: 1, out: expect.stringContaining("Stopped at the --max-spend limit") });
+  });
+
+  it("does not pay a reference model for answers it cannot save", async () => {
+    const before = good.seen.length;
+    const r = await tejrouter("collect", "--out", path.join(file("run.json"), "x.jsonl"), "--reference", "openrouter=large");
+    expect(r).toMatchObject({ code: 2, out: "", err: expect.stringContaining("Could not write") });
+    expect(good.seen).toHaveLength(before);
+    expect((await tejrouter("collect", "--out", file("made/for/it.jsonl"), "--reference", "openrouter=large")).code).toBe(0);
+    // Trying the path leaves nothing behind that would look like a tasks file.
+    await tejrouter("collect", "--out", file("made/nothing.jsonl"), "--reference", "openrouter=large", "--max-spend", "0");
+    expect(existsSync(file("made/nothing.jsonl"))).toBe(false);
+  });
+
+  it("tells opposite labels apart in the answers of a reference model", async () => {
+    // The app only ever got "not spam" from the log; the reference is the one that says "spam".
+    const router = await startUpstream((res, body) => {
+      const text = JSON.stringify(body.messages);
+      sendJson(res, 200, completion(body.model === "app" ? "not spam" : text.includes("prize") ? "spam" : "ham"));
+    });
+    process.env.OPENROUTER_BASE_URL = router.url;
+    process.env.TEJROUTER_TRAFFIC_DIR = file("mail");
+    try {
+      const s = await startServer({ routers: "openrouter=app", port: "0", record: true });
+      for (const mail of ["You won a prize", "Lunch at noon?"]) await (await ask(s.url, `Spam or not: ${mail}`)).text();
+      await s.close();
+      expect((await tejrouter("collect", "--out", file("mail.jsonl"), "--reference", "openrouter=strong")).code).toBe(0);
+      const tasks = parseTasksFile(readFileSync(file("mail.jsonl"), "utf8")).tasks;
+      const spam = tasks.find((t) => t.expected === "spam")!;
+      expect([grade(spam, "spam").score, grade(spam, "not spam").score]).toEqual([1, 0]);
+    } finally {
+      process.env.OPENROUTER_BASE_URL = good.url;
+      process.env.TEJROUTER_TRAFFIC_DIR = file("traffic");
+      await router.close();
+    }
+  });
+
+  it("does not mark the app's model wrong for wording a label its own way", async () => {
+    const level = (body: unknown) => (/urgent/.test(JSON.stringify(body)) ? "High" : "Low");
+    const router = await startUpstream((res, body) => sendJson(res, 200, completion(body.model === "app" ? `${level(body.messages)} priority` : level(body.messages))));
+    process.env.OPENROUTER_BASE_URL = router.url;
+    process.env.TEJROUTER_TRAFFIC_DIR = file("tickets");
+    try {
+      const s = await startServer({ routers: "openrouter=app", port: "0", record: true });
+      for (let i = 0; i < 8; i++) await (await ask(s.url, `How high is the priority? Ticket ${i}${i % 2 ? ", urgent" : ""}`)).text();
+      await s.close();
+      expect((await tejrouter("collect", "--out", file("tickets.jsonl"), "--reference", "openrouter=strong")).code).toBe(0);
+      const tasks = parseTasksFile(readFileSync(file("tickets.jsonl"), "utf8")).tasks;
+      expect(tasks).toHaveLength(8);
+      for (const t of tasks) expect([t.expected, grade(t, `${t.expected} priority`).score]).toEqual([t.expected, 1]);
+    } finally {
+      process.env.OPENROUTER_BASE_URL = good.url;
+      process.env.TEJROUTER_TRAFFIC_DIR = file("traffic");
+      await router.close();
+    }
+  });
+
+  it("keeps the answers already paid for on Ctrl-C", async () => {
+    let calls = 0;
+    const slow = await startUpstream(async (res) => {
+      calls++;
+      await sleep(150);
+      sendJson(res, 200, completion("42", { usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.02 } }));
+    });
+    process.env.TEJROUTER_TRAFFIC_DIR = file("many");
+    try {
+      const s = await startServer({ routers: "openrouter=large", port: "0", record: true });
+      for (let i = 0; i < 9; i++) await (await ask(s.url, `Question ${i}`)).text();
+      await s.close();
+      process.env.OPENROUTER_BASE_URL = slow.url;
+      const r = start("collect", "--out", file("stopped.jsonl"), "--reference", "openrouter=large");
+      await until(() => calls >= 4);
+      process.emit("SIGINT");
+      expect(await r.code).toBe(130);
+      expect(calls).toBe(4);
+      expect(r.err.join("\n")).toContain("Press Ctrl-C again to quit now");
+      expect(r.out.join("\n")).toContain("Wrote 4 tasks");
+      expect(r.out.join("\n")).toContain("Stopped by Ctrl-C after 4 of 9 prompts.");
+      expect(readFileSync(file("stopped.jsonl"), "utf8").trim().split("\n")).toHaveLength(4);
+    } finally {
+      process.env.OPENROUTER_BASE_URL = good.url;
+      process.env.TEJROUTER_TRAFFIC_DIR = file("traffic");
+      await slow.close();
+    }
+  });
+
+  it("says what it follows, and keeps serving when nobody reads its output any more", async () => {
+    const s = start("serve", "--routes", file("routes.json"), "--port", "0");
+    await until(() => s.out.length > 0);
+    expect(s.out[0]).toMatch(/Learned from the run ".*tasks\.jsonl" for the lowest cost\./);
+    const url = /http:\/\/[\d.]+:\d+/.exec(s.out[0])![0];
+    process.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+    process.stderr.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+    expect((await ask(url, `${KINDS.support}, case one`)).status).toBe(200);
+    expect(() => process.stdout.emit("error", new Error("something else"))).toThrow("something else");
+    process.emit("SIGINT");
+    expect(await s.code).toBe(0);
+  });
+
+  it("refuses a --timeout that Node would cut short", async () => {
+    await expect(startServer({ routers: "openrouter=large", port: "0", timeout: "301" })).rejects.toThrow(/--timeout must be at most 300.*300 seconds without data/);
+    await (await startServer({ routers: "openrouter=large", port: "0", timeout: "300" })).close();
   });
 
   it("refuses to open up to other machines without a key, and explains a bad setup", async () => {
@@ -195,12 +421,30 @@ describe("serve, usage and collect", () => {
     }
   });
 
-  it("leaves out targets that have no key", () => {
-    const file = parseRoutes(JSON.stringify({ default: { to: "martian=x", fallbacks: ["openrouter=large"] }, routes: { code: "martian=x", sql: "openrouter=small" } }));
-    const { routes, problems } = usableRoutes(file);
+  it("leaves out routers that have no key", () => {
+    const evidence = { tasks: 30, accuracy: 0.9, costUsd: 0.001, latencyMs: 500 };
+    const file = parseRoutes(JSON.stringify({ default: { to: "martian=x", fallbacks: ["openrouter=large"], evidence }, routes: { code: "martian=x", sql: { to: "openrouter=small", evidence } } }));
+    const { routes, problems, toDefault } = usableRoutes(file);
     expect(routes.default).toEqual({ to: "openrouter=large", fallbacks: [] });
-    expect(Object.keys(routes.routes)).toEqual(["sql"]);
+    // What was measured on all tasks says nothing about code alone, so it is not copied.
+    expect(usableRoutes({ ...file, default: { to: "openrouter=large", fallbacks: [], evidence } }).routes.routes.code).toEqual({ to: "openrouter=large", fallbacks: [] });
+    expect(routes.routes).toEqual({ code: routes.default, sql: { to: "openrouter=small", fallbacks: [], evidence } });
+    expect(toDefault).toEqual(["code"]);
     expect(problems).toEqual(["martian=x needs MARTIAN_API_KEY in .env.local"]);
-    expect(() => usableRoutes(parseRoutes('{"default": "martian=x"}'))).toThrow(/No target of the default route can be called/);
+    expect(() => usableRoutes(parseRoutes('{"default": "martian=x"}'))).toThrow(/No router or model of the default route can be called/);
+  });
+
+  it("sends a kind to the default route when none of its own routers has a key", async () => {
+    writeFileSync(file("support.json"), '{"default": "openrouter=large", "routes": {"support": "martian=x"}}');
+    const s = start("serve", "--routes", file("support.json"), "--port", "0");
+    await until(() => s.out.length > 0);
+    try {
+      expect(s.err.join("\n")).toContain("support goes to the default route");
+      const r = await ask(/http:\/\/[\d.]+:\d+/.exec(s.out[0])![0], "hi", "tejrouter/support");
+      expect([r.status, r.headers.get("x-tejrouter-target")]).toEqual([200, "openrouter=large"]);
+    } finally {
+      process.emit("SIGINT");
+      await s.code;
+    }
   });
 });

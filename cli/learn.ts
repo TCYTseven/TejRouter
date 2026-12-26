@@ -1,10 +1,10 @@
-import { existsSync, promises as fs } from "node:fs";
+import { promises as fs, statSync } from "node:fs";
 import { CUSTOM_SUITE_ID, parseTasksFile } from "@/lib/bench/custom";
 import type { BenchRun } from "@/lib/bench/types";
-import { learnRoutes, promptText, ROUTES_FILE, type LearnReport, type Prefer } from "@/lib/routes";
+import { learnRoutes, promptText, ROUTES_FILE, type LearnReport, type Prefer, type RoutesFile } from "@/lib/routes";
 import { ms, pct, usd } from "@/components/report/format";
 import { style, textTable, type Style } from "./render";
-import { colorOn, points, readTasks, resolveRun, UsageError, type Flags } from "./shared";
+import { colorOn, points, readTasks, resolveRun, UsageError, writeTo, type Flags } from "./shared";
 
 const PREFER: Prefer[] = ["cost", "speed", "accuracy"];
 
@@ -37,10 +37,47 @@ function kindsTable(r: LearnReport): string {
 }
 
 function render(r: LearnReport, st: Style): string {
-  const out = [st.bold(r.runName), st.dim(`${r.tasks} tasks, ${r.singles.length} targets`), "", st.bold(r.verdict[0]), ...r.verdict.slice(1)];
+  const out = [st.bold(r.runName), st.dim(`${r.tasks} tasks, ${r.singles.length} routers or models`), "", st.bold(r.verdict[0]), ...r.verdict.slice(1)];
   if (r.strategy === "by-kind") out.push("", kindsTable(r));
   if (r.notes.length) out.push("", st.bold("Notes"), ...r.notes.map((n) => `- ${n}`));
   return out.join("\n");
+}
+
+/**
+ * Write the routes without losing changes made by hand: a file `learn` did not write stays as it is, and one it
+ * did is copied to .bak when the routes in it are different.
+ */
+async function save(file: string, routes: RoutesFile): Promise<{ replaced: boolean; backup: string | null }> {
+  let old = "";
+  // --out can also name a pipe, which holds no routes to lose.
+  if (statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    old = await fs.readFile(file, "utf8").catch((e: Error) => {
+      throw new UsageError(`Could not read ${file}, which these routes would replace: ${e.message}`);
+    });
+  }
+  let backup: string | null = null;
+  if (old.trim()) {
+    const there = parsed(old);
+    if (there === undefined) throw new UsageError(`${file} is not valid JSON, so it was left as it is. Fix it, or name another file with --out.`);
+    if (!there?.learned) {
+      throw new UsageError(
+        `${file} was not written by \`tejrouter learn\` (it has no "learned" part), so it was left as it is. Name another file with --out, such as --out tejrouter.routes.learned.json, or move this one away first.`,
+      );
+    }
+    const content = (r: Partial<RoutesFile>) => JSON.stringify({ ...r, createdAt: "" });
+    if (content(there) !== content(routes)) await writeTo((backup = `${file}.bak`), old);
+  }
+  await writeTo(file, `${JSON.stringify(routes, null, 2)}\n`);
+  return { replaced: Boolean(old.trim()), backup };
+}
+
+/** Undefined when it is not JSON. */
+function parsed(text: string): Partial<RoutesFile> | null | undefined {
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch {
+    return undefined;
+  }
 }
 
 /** Turn a run into a routes file for `tejrouter serve`. */
@@ -54,9 +91,9 @@ export async function learn(flags: Flags, positionals: string[]): Promise<number
     ...(maxLoss != null ? { maxLoss } : {}),
   });
   const file = flags.out ?? ROUTES_FILE;
-  const replaced = existsSync(file);
-  await fs.writeFile(file, `${JSON.stringify(routes, null, 2)}\n`, "utf8");
+  const { replaced, backup } = await save(file, routes);
   if (flags.json) {
+    if (backup) console.error(`The routes that were in ${file} are now in ${backup}.`);
     console.log(JSON.stringify({ ...report, savedTo: file }, null, 2));
     return 0;
   }
@@ -64,7 +101,7 @@ export async function learn(flags: Flags, positionals: string[]): Promise<number
   console.log(
     [
       "",
-      `Routes ${replaced ? "replaced in" : "written to"} ${file}. They are plain JSON: change any of them by hand.`,
+      `Routes ${replaced ? "replaced in" : "written to"} ${file}. ${backup ? `The ones that were there are now in ${backup}.` : "They are plain JSON: change any of them by hand."}`,
       `Next: tejrouter serve${file === ROUTES_FILE ? "" : ` --routes ${file}`}`,
     ].join("\n"),
   );

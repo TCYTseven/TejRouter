@@ -9,7 +9,7 @@ import { listRuns, saveRun } from "@/lib/bench/store";
 import { SUITES } from "@/lib/bench/suites";
 import { HARD_MIN_DIFFICULTY, type BenchRun, type BenchRunConfig, type BenchSuite } from "@/lib/bench/types";
 import { callChat } from "@/lib/providers/client";
-import { LearnError, RoutesError, ROUTES_FILE } from "@/lib/routes";
+import { LearnError, MIN_TASKS, RoutesError, ROUTES_FILE } from "@/lib/routes";
 import { getProviderSpec } from "@/lib/providers/registry";
 import { providerStatuses } from "@/lib/providers/server";
 import { ms, pct, usd } from "@/components/report/format";
@@ -19,8 +19,8 @@ import { findMisses } from "./failures";
 import { ENV_FILE, TASKS_FILE, init } from "./init";
 import { learn } from "./learn";
 import { renderMarkdown, renderText, style, textTable } from "./render";
-import { UsageError, OPTIONS, colorOn, fraction, list, number, parseArms, points, readTasks, resolveRun, type Flags } from "./shared";
-import { DEFAULT_PORT, route, serve } from "./serve";
+import { UsageError, OPTIONS, colorOn, fraction, list, number, parseArms, points, readTasks, resolveRun, stopOnInterrupt, type Flags } from "./shared";
+import { DEFAULT_PORT, MAX_TIMEOUT_S, route, serve } from "./serve";
 import { checkGate, summarize, type Gate, type GateOptions } from "./summary";
 import { collect, usage } from "./traffic";
 
@@ -72,15 +72,20 @@ Learn options
   --prefer <what>      cost (default), speed or accuracy
   --max-loss <points>  Accuracy to give up for a cheaper or faster model, at most (default 2)
   --tasks <file>       The tasks file, for runs saved before prompts were kept with them
-  --out <file>         Where to write the routes (default ${ROUTES_FILE})
+  --out <file>         Where to write the routes (default ${ROUTES_FILE}).
+                       Learned routes that change are kept in <file>.bak; a file written by
+                       hand is never replaced
 
 Serve options
   --routes <file>      Routes to follow (default ${ROUTES_FILE} when it exists)
   --routers <list>     No routes file: send everything to the first router and fail over to the rest
   --port <n>           Port (default ${DEFAULT_PORT})
   --host <address>     Address to listen on (default 127.0.0.1; others need TEJROUTER_SERVE_KEY)
-  --timeout <seconds>  Move on when a router stays silent this long (default 120)
-  --max-spend <usd>    Refuse requests once this session has cost this much
+  --timeout <seconds>  Move on when there is no first token within this time, or a gap this long
+                       later in the stream. Without streaming, the whole reply has to arrive in
+                       time (default 120, at most ${MAX_TIMEOUT_S})
+  --max-spend <usd>    Refuse new requests once this session has cost this much. Those already
+                       running still finish
   --record             Keep prompts and replies in the log, for collect
 
 Usage and collect options
@@ -88,6 +93,7 @@ Usage and collect options
   --reference <router=model>
                        usage: compare the cost with this model's list price
                        collect: let this model write the expected answers
+  --max-spend <usd>    collect: stop asking that model once it has cost this much
   --limit <n>          collect: tasks to keep (default 50)
   --out <file>         collect: where to write the tasks (default traffic.jsonl)
 
@@ -102,7 +108,7 @@ Output
   --md <file>          Write the full report as Markdown
   --out <file>         Write the run (every call and answer) as JSON
   --csv <file>         Write one row per call (task, correct, model served, latency, cost, reply)
-  --json               Print the summary as JSON instead of text
+  --json               Print the result as JSON instead of text (every command that reports one)
   --limit <n>          failures: tasks to list per router (default 10, 0 for all)
 
 A run is "latest", a run id from "tejrouter runs", or a path to a run's JSON file.
@@ -137,6 +143,16 @@ function gateOptions(flags: Flags, hasBaseline: boolean): GateOptions {
   return { failUnder: fraction(flags, "fail-under"), maxDrop: points(flags, "max-drop"), ...(rise != null ? { maxCostIncrease: rise / 100 } : {}) };
 }
 
+/** What `learn` makes of a run, or what it lacks. Null when there are not two routers or models to choose between. */
+function afterRun(run: BenchRun): string | null {
+  const answered = [...new Set(run.samples.filter((s) => s.result.ok).map((s) => s.armId))];
+  if (answered.length < 2) return null;
+  const sent = new Set(run.samples.map((s) => `${s.armId} ${s.taskId}`));
+  const tasks = run.tasks.filter((t) => answered.every((arm) => sent.has(`${arm} ${t.id}`))).length;
+  if (tasks >= MIN_TASKS) return "Next: `tejrouter learn` turns this run into routes your app can use.";
+  return `To turn a run into routes your app can use, \`tejrouter learn\` needs at least ${MIN_TASKS} tasks, and this run has ${tasks}.`;
+}
+
 /** Analyse a run, apply the checks, print and write the outputs. Returns the exit code. */
 async function finish(run: BenchRun, flags: Flags, baseline: BenchRun | null, savedTo?: string): Promise<number> {
   const summary = summarize(run, analyzeRun(run));
@@ -157,7 +173,8 @@ async function finish(run: BenchRun, flags: Flags, baseline: BenchRun | null, sa
     console.log(renderText({ summary, drift, gate }, style(colorOn(process.stdout))));
     const files = [savedTo && `Run saved to ${savedTo}`, flags.md && `Report written to ${flags.md}`, flags.out && `Run written to ${flags.out}`, flags.csv && `Calls written to ${flags.csv}`].filter(Boolean);
     if (files.length) console.log(`\n${files.join("\n")}`);
-    if (savedTo && !run.aborted && run.arms.length > 1 && !gate) console.log("\nNext: `tejrouter learn` turns this run into routes your app can use.");
+    const next = savedTo && !run.aborted && !gate ? afterRun(run) : null;
+    if (next) console.log(`\n${next}`);
   }
   return gate && !gate.passed ? 1 : 0;
 }
@@ -256,14 +273,7 @@ async function bench(flags: Flags): Promise<number> {
   // Stopping (Ctrl-C or --max-spend) sends nothing new and waits for the calls in flight: they are
   // already paid for, so their answers are kept and their cost is counted.
   const stop = new AbortController();
-  let interrupted = false;
-  const onInterrupt = () => {
-    if (stop.signal.aborted) process.exit(130);
-    interrupted = true;
-    console.error("\nStopping: waiting for calls in flight, then saving what finished. Press Ctrl-C again to quit now.");
-    stop.abort();
-  };
-  process.on("SIGINT", onInterrupt);
+  const ctrlC = stopOnInterrupt(stop);
 
   const progress = progressReporter(plan.totalJobs);
   let spent = 0;
@@ -285,7 +295,7 @@ async function bench(flags: Flags): Promise<number> {
     { suites: extra, stop: stop.signal },
   );
   progress.done();
-  process.off("SIGINT", onInterrupt);
+  ctrlC.release();
 
   const saved = await saveRun(run);
   if (!saved.persisted) console.error(`The run could not be saved: ${saved.error}`);
@@ -298,7 +308,7 @@ async function bench(flags: Flags): Promise<number> {
     console.error(`\nStopped at the --max-spend limit of ${usd(budget)}: ${run.samples.length} of ${plan.totalJobs} calls finished and cost ${usd(spent)}.`);
     return 1;
   }
-  return run.aborted && interrupted ? 130 : code;
+  return run.aborted && ctrlC.interrupted ? 130 : code;
 }
 
 async function report(flags: Flags, positionals: string[]): Promise<number> {
@@ -466,11 +476,11 @@ export async function main(argv: string[]): Promise<number> {
       case "route":
         return await route(flags, rest);
       case "serve":
-        return await serve(flags);
+        return await serve(flags, rest);
       case "usage":
-        return await usage(flags);
+        return await usage(flags, rest);
       case "collect":
-        return await collect(flags);
+        return await collect(flags, rest);
       case "routers":
         return await routers(flags);
       case "suites":

@@ -1,4 +1,5 @@
 import { existsSync, promises as fs } from "node:fs";
+import path from "node:path";
 import type { parseArgs } from "node:util";
 import { listRuns, loadRun } from "@/lib/bench/store";
 import type { BenchRun, BenchRunConfig } from "@/lib/bench/types";
@@ -76,6 +77,46 @@ export function points(flags: Flags, name: "max-drop" | "max-loss"): number | un
   const n = Number(text);
   if (!text || !Number.isFinite(n) || n < 0 || n > 100) throw new UsageError(`--${name} must be a number of points from 0 to 100, got "${raw}".`);
   return n / 100;
+}
+
+/** For commands without arguments: ignoring a stray one would do something else than was asked. */
+export function noArguments(command: string, positionals: string[], hint: string): void {
+  if (positionals.length) throw new UsageError(`${command} takes no arguments, got "${positionals[0]}". ${hint}`);
+}
+
+/** Do something with a file the user named, in a directory that may not be there yet. */
+async function atPath(file: string, work: () => Promise<void>): Promise<void> {
+  try {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await work();
+  } catch (e) {
+    throw new UsageError(`Could not write ${file}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+export const writeTo = (file: string, text: string, mode?: number) => atPath(file, () => fs.writeFile(file, text, { encoding: "utf8", mode }));
+
+/** Find out that a new file cannot be written before paying for what goes in it. Leaves no empty file behind. */
+export const checkNewFile = (file: string) =>
+  atPath(file, async () => {
+    await (await fs.open(file, "wx")).close();
+    await fs.unlink(file);
+  });
+
+/**
+ * Ctrl-C while calls are being paid for: the first one aborts `stop`, so that nothing new is sent and what
+ * finished is kept, the second one quits. Call `release` when the calls are done.
+ */
+export function stopOnInterrupt(stop: AbortController): { interrupted: boolean; release(): void } {
+  const onInterrupt = () => {
+    if (stop.signal.aborted) process.exit(130);
+    state.interrupted = true;
+    console.error("\nStopping: waiting for calls in flight, then saving what finished. Press Ctrl-C again to quit now.");
+    stop.abort();
+  };
+  const state = { interrupted: false, release: () => void process.off("SIGINT", onInterrupt) };
+  process.on("SIGINT", onInterrupt);
+  return state;
 }
 
 export async function readTasks(file: string): Promise<string> {

@@ -4,13 +4,15 @@ import { serveGateway } from "@/lib/gateway/http";
 import { createTrafficLog, trafficDir } from "@/lib/gateway/log";
 import type { TrafficRecord } from "@/lib/gateway/types";
 import { isConfigured, resolveProvider } from "@/lib/providers/server";
-import { classify, formatTarget, parseRoutes, parseTarget, promptText, routeFor, ROUTES_FILE, singleRoute, type Route, type RoutesFile } from "@/lib/routes";
+import { classify, formatTarget, parseRoutes, parseTarget, promptText, routeFor, ROUTES_FILE, singleRoute, type Prefer, type Route, type RoutesFile } from "@/lib/routes";
 import { ms, pct, usd } from "@/components/report/format";
-import { colorOn, number, parseArms, UsageError, type Flags } from "./shared";
+import { colorOn, noArguments, number, parseArms, UsageError, type Flags } from "./shared";
 import { style, textTable } from "./render";
 
 export const DEFAULT_PORT = 4141;
 const DEFAULT_TIMEOUT_S = 120;
+/** Node's fetch gives up by itself after this long without data. */
+export const MAX_TIMEOUT_S = 300;
 
 /** What a target is missing, or null when it can be called. */
 export function missingFor(target: string): string | null {
@@ -24,9 +26,9 @@ export function missingFor(target: string): string | null {
 
 /**
  * Leave out the targets that cannot be called from here, so a request never waits on one.
- * A route with none left falls back to the default route; a default with none left is an error.
+ * A kind with none left goes where the default route goes; a default with none left is an error.
  */
-export function usableRoutes(routes: RoutesFile): { routes: RoutesFile; problems: string[] } {
+export function usableRoutes(routes: RoutesFile): { routes: RoutesFile; problems: string[]; toDefault: string[] } {
   const why = new Map<string, string>();
   const keep = (route: Route): Route | null => {
     const usable = [route.to, ...route.fallbacks].filter((t) => {
@@ -39,14 +41,22 @@ export function usableRoutes(routes: RoutesFile): { routes: RoutesFile; problems
     const { evidence, ...rest } = route;
     return { ...rest, to: usable[0], fallbacks: usable.slice(1), ...(evidence && usable[0] === route.to ? { evidence } : {}) };
   };
+  const problems = () => [...why].map(([target, problem]) => `${target} ${problem}`);
   const fallback = keep(routes.default);
-  const kinds = Object.entries(routes.routes).flatMap(([kind, r]) => {
+  if (!fallback) throw new UsageError(`No router or model of the default route can be called: ${problems().join("; ")}.`);
+  const toDefault: string[] = [];
+  const kinds = Object.entries(routes.routes).map(([kind, r]): [string, Route] => {
     const kept = keep(r);
-    return kept ? [[kind, kept] as const] : [];
+    if (!kept) toDefault.push(kind);
+    return [kind, kept ?? { to: fallback.to, fallbacks: fallback.fallbacks }];
   });
-  const problems = [...why].map(([target, problem]) => `${target} ${problem}`);
-  if (!fallback) throw new UsageError(`No target of the default route can be called: ${problems.join("; ")}.`);
-  return { routes: { ...routes, default: fallback, routes: Object.fromEntries(kinds) }, problems };
+  return { routes: { ...routes, default: fallback, routes: Object.fromEntries(kinds) }, problems: problems(), toDefault };
+}
+
+/** Say on stderr what usableRoutes left out. */
+function explainSkipped({ problems, toDefault }: { problems: string[]; toDefault: string[] }): void {
+  for (const p of problems) console.error(`Skipped: ${p}.`);
+  for (const kind of toDefault) console.error(`${kind} goes to the default route, because none of its own routers or models can be called.`);
 }
 
 export async function readRoutes(file: string): Promise<RoutesFile> {
@@ -81,10 +91,13 @@ export interface Running {
 }
 
 /** Start the endpoint. `serve` keeps it open until Ctrl-C. */
-export async function startServer(flags: Flags, onRecord?: (r: TrafficRecord) => void): Promise<Running & { from: string; problems: string[] }> {
+export async function startServer(flags: Flags, onRecord?: (r: TrafficRecord) => void): Promise<Running & { from: string; problems: string[]; toDefault: string[] }> {
   const port = number(flags, "port", { int: true, min: 0 }) ?? DEFAULT_PORT;
   if (port > 65535) throw new UsageError(`--port must be at most 65535, got "${flags.port}".`);
   const timeoutS = number(flags, "timeout", { min: 1 }) ?? DEFAULT_TIMEOUT_S;
+  if (timeoutS > MAX_TIMEOUT_S) {
+    throw new UsageError(`--timeout must be at most ${MAX_TIMEOUT_S} seconds, got "${flags.timeout}". Node ends a call by itself after ${MAX_TIMEOUT_S} seconds without data, so a longer limit would not hold.`);
+  }
   const maxSpendUsd = number(flags, "max-spend", { min: 0 });
   const host = flags.host ?? "127.0.0.1";
   const apiKey = process.env.TEJROUTER_SERVE_KEY?.trim() || null;
@@ -92,7 +105,7 @@ export async function startServer(flags: Flags, onRecord?: (r: TrafficRecord) =>
     throw new UsageError(`--host ${host} lets other machines spend your router credits. Set TEJROUTER_SERVE_KEY first; callers then send it as their API key.`);
   }
   const picked = await pickRoutes(flags);
-  const { routes, problems } = usableRoutes(picked.routes);
+  const { routes, problems, toDefault } = usableRoutes(picked.routes);
 
   const log = createTrafficLog();
   const gateway = createGateway({
@@ -121,6 +134,7 @@ export async function startServer(flags: Flags, onRecord?: (r: TrafficRecord) =>
     routes,
     from: picked.from,
     problems,
+    toDefault,
     get requests() {
       return gateway.status().requests;
     },
@@ -145,22 +159,33 @@ export function requestLine(r: TrafficRecord): string {
   return `${when}  ${kind} → ${r.target}  ${ms(r.latencyMs)}  ${cost}${failed.length ? `  (after ${failed.join("; ")})` : ""}`;
 }
 
-export async function serve(flags: Flags): Promise<number> {
+const GOAL: Record<Prefer, string> = { cost: "the lowest cost", speed: "the shortest time", accuracy: "the highest accuracy" };
+
+export async function serve(flags: Flags, positionals: string[]): Promise<number> {
+  noArguments("serve", positionals, `To follow a routes file, use --routes ${positionals[0]}.`);
+  if (flags.json) throw new UsageError(`serve has no --json. It logs each request as a line of JSON in ${trafficDir()}, and \`tejrouter usage --json\` adds them up.`);
+  // Whatever reads the output (`serve | head -1`, a log viewer) may go away. That must not end the endpoint.
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on("error", (e: NodeJS.ErrnoException) => {
+      if (e.code !== "EPIPE") throw e;
+    });
+  }
   const st = style(colorOn(process.stdout));
   const running = await startServer(flags, (r) => console.log(r.ok || r.cancelled ? requestLine(r) : st.bad(requestLine(r))));
   const { routes } = running;
-  for (const p of running.problems) console.error(`Skipping ${p}.`);
+  explainSkipped(running);
   const kinds = Object.entries(routes.routes);
   console.log(
     [
       st.bold(`TejRouter is listening on ${running.url}/v1`),
       `Routes from ${running.from}. Point any OpenAI client at that base URL and use the model "tejrouter/auto".`,
+      ...(routes.learned ? [`Learned from the run "${routes.learned.runName}" for ${GOAL[routes.learned.prefer]}.`] : []),
       ...(process.env.TEJROUTER_SERVE_KEY?.trim() ? ["Callers must send TEJROUTER_SERVE_KEY as their API key."] : ["Any API key works; your router keys stay here."]),
       "",
       textTable(["Kind of task", "Send to"], [...kinds.map(([k, r]) => [k, arrow(r)]), [kinds.length ? "anything else" : "everything", arrow(routes.default)]]),
       "",
       flags.record ? `Recording prompts and replies in ${trafficDir()}.` : `Logging cost and timing (no prompts) in ${trafficDir()}. Add --record to keep prompts for \`tejrouter collect\`.`,
-      ...(flags["max-spend"] !== undefined ? [`Requests are refused once this session has cost ${usd(number(flags, "max-spend"))}.`] : []),
+      ...(flags["max-spend"] !== undefined ? [`New requests are refused once this session has cost ${usd(number(flags, "max-spend"))}.`] : []),
       "Press Ctrl-C to stop.",
       "",
     ].join("\n"),
@@ -175,7 +200,7 @@ export async function serve(flags: Flags): Promise<number> {
     process.on("SIGTERM", stop);
   });
   await running.close();
-  console.log(`\nStopped after ${running.requests} request${running.requests === 1 ? "" : "s"}, ${usd(running.spentUsd)}.${running.requests ? " See `tejrouter usage`." : ""}`);
+  console.log(`\nStopped after ${running.requests} request${running.requests === 1 ? "" : "s"}, ${running.spentUsd ? "about " : ""}${usd(running.spentUsd)}.${running.requests ? " See `tejrouter usage`." : ""}`);
   return 0;
 }
 
@@ -183,8 +208,16 @@ export async function serve(flags: Flags): Promise<number> {
 export async function route(flags: Flags, positionals: string[]): Promise<number> {
   const prompt = positionals.join(" ").trim();
   if (!prompt) throw new UsageError('route needs a prompt: tejrouter route "What is 17% of 2340?"');
-  const file = flags.routes ?? ROUTES_FILE;
-  const routes = await readRoutes(file);
+  let routes = await readRoutes(flags.routes ?? ROUTES_FILE);
+  try {
+    // As serve would follow them from here.
+    const usable = usableRoutes(routes);
+    explainSkipped(usable);
+    routes = usable.routes;
+  } catch (e) {
+    if (!(e instanceof UsageError)) throw e;
+    console.error(`${e.message} \`tejrouter serve\` would not start here, so this follows the file as written.`);
+  }
   const guess = routes.classifier ? classify(routes.classifier, promptText([{ role: "user", content: prompt }])) : { kind: null, best: [] };
   const own = guess.kind != null ? routeFor(routes, guess.kind) : null;
   const chosen = own ?? routes.default;
@@ -192,15 +225,18 @@ export async function route(flags: Flags, positionals: string[]): Promise<number
     console.log(JSON.stringify({ kind: guess.kind, scores: guess.best, route: own ? guess.kind : "default", ...chosen }, null, 2));
     return 0;
   }
+  const named = Object.keys(routes.routes)[0];
+  const byDefault = () => {
+    if (guess.kind) return `This looks like ${guess.kind}, which has no route of its own, so it goes to the default: ${chosen.to}.`;
+    if (routes.classifier) return `No kind of task is a clear match, so it goes to the default: ${chosen.to}.`;
+    if (named) return `These routes have no classifier, so the kind is only known when your app names it, such as tejrouter/${named}. This goes to the default: ${chosen.to}.`;
+    return `These routes do not split by kind of task, so it goes to the default: ${chosen.to}.`;
+  };
   const near = guess.best.slice(0, 3).map((b) => `${b.kind} ${b.score.toFixed(2)}`).join(", ");
   const e = chosen.evidence;
   console.log(
     [
-      own
-        ? `This looks like ${guess.kind}, so it goes to ${chosen.to}.`
-        : guess.kind
-          ? `This looks like ${guess.kind}, which has no route of its own, so it goes to the default: ${chosen.to}.`
-          : `${routes.classifier ? "No kind of task is a clear match" : "These routes do not split by kind of task"}, so it goes to the default: ${chosen.to}.`,
+      own ? `This looks like ${guess.kind}, so it goes to ${chosen.to}.` : byDefault(),
       ...(chosen.fallbacks.length ? [`If that fails: ${chosen.fallbacks.join(", then ")}.`] : []),
       ...(e ? [`In the benchmark it got ${pct(e.accuracy, 0)} of ${e.tasks} ${own ? `${guess.kind} ` : ""}tasks right${e.costUsd != null ? ` at ${usd(e.costUsd)} per answer` : ""}.`] : []),
       ...(near ? [`Closest kinds: ${near}.`] : []),
