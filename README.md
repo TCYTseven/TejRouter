@@ -37,7 +37,7 @@ They work from any directory. No account, and no keys needed to try them.
 LLM routers (Ramp Router, Enclave Cyberouter, OpenRouter, Requesty, FastLLM, Martian, or any OpenAI-compatible gateway) all promise to send each prompt to the right model. TejRouter checks that promise on prompts with known answers, yours or the 249 built in, and tells you which router is more accurate, cheaper or faster, whether the difference is real, and whether a router got worse since the last time you checked. Then it puts the answer to work: `learn` writes routes from the run, and `serve` follows them for any app that speaks the OpenAI API.
 
 - **One command to an answer.** `npm run bench` prints which router to use. No account and no database.
-- **A lower bill, with the evidence.** `learn` looks for the cheapest model within 2 points of your best one on each kind of task, and reports the saving and the accuracy on prompts it held out. When one model for everything is the better choice, it says so.
+- **A lower bill, with the evidence.** `learn` looks for the cheapest model within 2 points of your best one on each kind of task, and reports the saving and the accuracy on prompts it had not seen. When one model for everything is the better choice, it says so.
 - **Failover included.** When a router is down, slow or rate limited, `serve` tries the next one before your app has received a single token.
 - **Your own prompts.** Point it at a file of prompts and expected answers to test routers on your workload instead of a generic benchmark.
 - **Runs in CI.** Compare each run with a saved baseline and fail the job when a router's accuracy drops.
@@ -61,7 +61,7 @@ npx github:TCYTseven/TejRouter init
 npx github:TCYTseven/TejRouter bench --tasks prompts.jsonl
 ```
 
-When the run holds two or more routers or models, turn it into routes and point your app at them:
+When the run holds two or more routers or models and at least 10 tasks (the starter file has 6), turn it into routes and point your app at them:
 
 ```bash
 npx github:TCYTseven/TejRouter learn
@@ -122,7 +122,7 @@ The output below comes from two simulated models, `acme/small` and `acme/large`,
 
 ### 1. Learn the routes
 
-`learn` reads a saved run (the latest by default) and writes `tejrouter.routes.json`: for each kind of task, the cheapest target whose accuracy is within 2 points of the best one.
+`learn` reads a saved run (the latest by default) and writes `tejrouter.routes.json`: for each kind of task, the cheapest router or model whose accuracy is within 2 points of the best one.
 
 ```bash
 npm run bench -- --routers openrouter=acme/small,requesty=acme/large --preset standard --seed 1
@@ -143,7 +143,7 @@ instruction      23  openrouter=acme/small   100%        $0.000026  the same
 ...
 ```
 
-The kind is the `category` you give your tasks, or the task set for the built-in ones. The score comes from prompts that were held out while learning, sent where their text was classified, so a prompt taken for the wrong kind counts against it. When splitting by kind saves little, costs accuracy or rests on too few tasks, the file holds one route for everything and `learn` says which of these it was.
+The kind is the `category` you give your tasks, or the task set for the built-in ones. The score comes from prompts that were set aside while learning and then sent where their text was classified, so a prompt taken for the wrong kind counts against it. When splitting by kind saves little, costs accuracy or rests on too few tasks, the file holds one route for everything and `learn` says which of these it was.
 
 `--prefer speed` or `--prefer accuracy` changes the goal, and `--max-loss 5` allows five points of accuracy for a lower price. The file is plain JSON, so you can also write or edit it by hand:
 
@@ -155,6 +155,8 @@ The kind is the `category` you give your tasks, or the task set for the built-in
 ```
 
 With a file from `learn`, the kind is recognised from the prompt on your machine by word statistics, which adds under a millisecond and calls no model. In a handwritten file without a classifier, your app names the kind.
+
+Running `learn` again replaces the routes it wrote before. When they are different, for instance because you edited them, the old file is kept as `tejrouter.routes.json.bak`. A file that `learn` did not write is never replaced: name another one with `--out`.
 
 ### 2. Serve them
 
@@ -182,25 +184,27 @@ await client.chat.completions.create({ model: "tejrouter/auto", messages: [{ rol
 | --- | --- |
 | `tejrouter/auto` | The route of the kind the prompt is recognised as, or the default route |
 | `tejrouter/<kind>`, such as `tejrouter/support` | That kind's route, when your app already knows the kind |
-| `router=model`, such as `openrouter=openai/gpt-4o-mini` | That target only, without fallbacks |
+| `router=model`, such as `openrouter=openai/gpt-4o-mini` | That router and model only, without fallbacks |
 
 Streaming, tools, images and every other parameter are passed on as they came. Routers that TejRouter reaches through another API (Ramp Router) and the practice routers take plain text chats only, so requests with tools or images skip them.
 
-You can also serve without a benchmark. `serve --routers openrouter,requesty` sends everything to the first and fails over to the second.
+You can also serve without a benchmark. `serve --routers openrouter,requesty` sends everything to the first and fails over to the second. In a routes file, a router without a key is skipped, and a kind of task with none left goes to the default route; `serve` says so when it starts.
 
-**When a target fails.** A network error, a timeout (`--timeout`, 120 seconds of silence by default), a rate limit, or any error status except 400 and 422 moves the request to the next target. This happens before the first token reaches your app, streams included. A rate-limited target is tried last for as long as it asks, up to a minute, and one that failed three times in a row is tried last for 30 seconds. A 400 or 422 means the request itself is wrong, so it goes back to your app unchanged. A stream that breaks after it started ends with an error, because your app already has part of the reply.
+**When a router fails.** A network error, a timeout, a rate limit, or any error status except 400 and 422 moves the request to the next router or model of the route. A 400 or 422 about the model or the context length does too, because the route chose the model. Any other 400 or 422 means the request itself is wrong, so it goes back to your app unchanged. Moving on happens before the first token reaches your app, streams included. A stream that breaks after it started ends with an error, because your app already has part of the reply.
 
-**What each reply tells you.** The headers `x-tejrouter-target`, `x-tejrouter-kind`, `x-tejrouter-reason` and `x-tejrouter-failed` say where the request went and what was tried first. `route` answers the same question without sending anything:
+A timeout is no first token within `--timeout` seconds (120 by default, 300 at most), or a gap this long later in the stream. Without streaming, the whole reply has to arrive within that time. A router or model that is rate limited is tried last for as long as it asks, up to a minute, and one that failed three times in a row is tried last for 30 seconds.
+
+**What each reply tells you.** The headers `x-tejrouter-target`, `x-tejrouter-kind`, `x-tejrouter-reason` and `x-tejrouter-failed` say where the request went, its kind, why it went there, and how many routers or models failed first. `route` answers the first three without sending anything:
 
 ```bash
 npm run cli -- route "What is 17% of 2340?"
 ```
 
-**Spending.** `--max-spend 5` refuses requests with a 402 once the session has cost five dollars. Calls without a known cost cannot count towards it.
+**Spending.** `--max-spend 5` refuses new requests with a 402 once the session has cost five dollars. Requests already running still finish, so the total can end over the limit. A reply that is stopped or breaks off has no reported cost, so an estimate from list prices counts towards the limit instead. If the model has no list price either, it cannot be counted.
 
 ### 3. See what it cost
 
-Each request is logged to `data/traffic/` with its kind, target, time, tokens and cost. Prompts and replies are left out unless you start `serve` with `--record`.
+Each request is logged to `data/traffic/` with its kind, the router and model it went to, time, tokens and cost. Prompts and replies are left out unless you start `serve` with `--record`. Without it, errors are also logged without text from the prompt.
 
 ```bash
 npm run cli -- usage
@@ -218,7 +222,7 @@ knowledge            10   $0.000791         17 ms
 math                  9    $0.00634         42 ms
 trivial               1  $0.0000177         32 ms
 
-Target                 Replies  Failures        Cost  Typical time
+Router or model        Replies  Failures        Cost  Typical time
 requesty=acme/large         51         0     $0.0292         42 ms
 openrouter=acme/small        9         2  $0.0000952         17 ms
 ```
@@ -236,7 +240,7 @@ npm run bench -- --routers openrouter=openai/gpt-4o-mini,openrouter=anthropic/cl
 npm run cli -- learn
 ```
 
-`collect` keeps the prompts whose reply can be checked without a judge (a number, a few words, a JSON object) and says why it left out the others. With `--reference`, a strong model writes the expected answers; without it they are the replies your app got, which favours the model that gave them. Read the file before you trust a score based on it.
+`collect` keeps the prompts whose reply can be checked without a judge (a number, a few words, a JSON object) and says why it left out the others. With `--reference`, a strong model writes the expected answers; without it they are the replies your app got, which favours the model that gave them. Read the file before you trust a score based on it. When you correct an answer that has a `grader` next to it, remove or change the grader too, because it was made from the old answer. Ctrl-C stops asking the strong model and keeps the answers it has given.
 
 ### Check the routes on new prompts
 
@@ -271,7 +275,7 @@ npm run bench -- --routers openrouter,requesty --tasks prompts.jsonl
 | `tejrouter learn [run]` | Turn a run into `tejrouter.routes.json` ([more](#1-learn-the-routes)) |
 | `tejrouter serve` | Start an OpenAI-compatible endpoint that follows the routes ([more](#2-serve-them)) |
 | `tejrouter route "<prompt>"` | Show where a prompt would go and why, without sending it |
-| `tejrouter usage` | What the traffic through `serve` cost, by kind of task and by target |
+| `tejrouter usage` | What the traffic through `serve` cost, by kind of task and by router or model |
 | `tejrouter collect` | Turn recorded traffic into a tasks file ([more](#4-turn-traffic-into-the-next-benchmark)) |
 | `tejrouter report [run]` | Print the report for a saved run (default: the latest) |
 | `tejrouter compare <before> <now>` | Compare two saved runs of the same routers |
@@ -305,19 +309,19 @@ Options for routing:
 | Option | Command | Meaning |
 | --- | --- | --- |
 | `--prefer cost`, `speed` or `accuracy` | `learn` | What to optimise once accuracy is close enough (default `cost`) |
-| `--max-loss points` | `learn` | Accuracy to give up for a cheaper or faster target, at most (default 2) |
+| `--max-loss points` | `learn` | Accuracy to give up for a cheaper or faster router or model, at most (default 2) |
 | `--tasks file` | `learn` | The tasks file, for runs on your own prompts saved by an older version |
 | `--routes file` | `serve`, `route` | Routes to follow (default `tejrouter.routes.json`) |
 | `--routers a,b=model` | `serve` | No routes file: use the first and fail over to the rest |
 | `--port n`, `--host address` | `serve` | Where to listen (default `127.0.0.1:4141`). Another host needs `TEJROUTER_SERVE_KEY` |
-| `--timeout seconds` | `serve` | Move on when a target stays silent this long (default 120) |
+| `--timeout seconds` | `serve` | Move on when there is no first token within this time, or a gap this long later in the stream. Without streaming, the whole reply has to arrive in time (default 120, at most 300) |
 | `--record` | `serve` | Keep prompts and replies in the log, for `collect` |
-| `--max-spend usd` | `serve`, `collect` | Stop spending at this much |
+| `--max-spend usd` | `serve`, `collect` | Refuse new requests, or stop asking the `--reference` model, once this much was spent. Requests already running still finish, so the total can end over the limit |
 | `--days n` | `usage`, `collect` | How far back to look (default 30) |
 | `--reference router=model` | `usage`, `collect` | Compare with this model's list price, or let it write the expected answers |
 | `--limit n` | `collect` | Tasks to keep (default 50) |
-| `--out file` | `learn`, `collect` | Where to write the routes or the tasks |
-| `--json` | `learn`, `route`, `usage` | Print the result as JSON |
+| `--out file` | `learn`, `collect` | Where to write the routes (default `tejrouter.routes.json`) or the tasks (default `traffic.jsonl`) |
+| `--json` | `learn`, `route`, `usage`, `collect` | Print the result as JSON |
 
 `failures` lists first the tasks the other routers got right, which is where a router is losing to its competitors rather than to a hard prompt:
 
@@ -410,7 +414,7 @@ Any agent that can run a shell command can use TejRouter; there is nothing to in
 npx github:TCYTseven/TejRouter bench --routers openrouter,requesty --tasks prompts.jsonl --json
 ```
 
-`learn --json`, `route --json` and `usage --json` work the same way.
+`learn --json`, `route --json`, `usage --json` and `collect --json` work the same way.
 
 ## Web dashboard
 
@@ -476,9 +480,9 @@ Formulas, assumptions and references are in [`docs/METHODOLOGY.md`](docs/METHODO
 
 **The command line** reads keys from `.env.local` or the environment and sends them only to the router they belong to. Runs are saved under `data/runs/` in the directory you run it in (set `TEJROUTER_RUNS_DIR` to move them); a saved run holds replies and, for your own tasks, the prompts, never keys. Code tasks are graded in a `node:vm` context with no access to `process` or `require`.
 
-**`tejrouter serve`** spends credits on your keys, so it listens on this machine only and turns away requests that a web page could send (a foreign `Origin` or `Host`, or a body that is not JSON). To listen on another address, set `TEJROUTER_SERVE_KEY`; callers then send it as their API key. The traffic log in `data/traffic/` (set `TEJROUTER_TRAFFIC_DIR` to move it) is readable by your user only and ignored by git. It holds prompts and replies only with `--record`.
+**`tejrouter serve`** spends credits on your keys, so it listens on this machine only and turns away requests that a web page could send (a foreign `Origin` or `Host`, or a body that is not JSON). To listen on another address, set `TEJROUTER_SERVE_KEY`; callers then send it as their API key. The traffic log in `data/traffic/` (set `TEJROUTER_TRAFFIC_DIR` to move it) is readable by your user only and ignored by git. It holds prompts and replies only with `--record`; without it, errors are logged without text from the prompt.
 
-**Files with your prompts in them.** A routes file learned from your tasks holds words from their prompts, a `collect` file holds whole prompts, and a saved run on your own tasks holds the first 4,000 characters of each. Check them before you commit or share them.
+**Files with your prompts in them.** A routes file learned from your tasks holds words from their prompts, a `collect` file holds whole prompts, and a saved run on your own tasks holds up to 4,000 characters of each: the start and the end of a longer one. Check them before you commit or share them.
 
 **Keys saved in Settings** live in the browser's localStorage (`tejrouter:browser-keys:v1`). Any call that uses one goes straight from the browser to the router: Compare, the router test and model lists call it with the same client the server uses ([`lib/providers/openai.ts`](lib/providers/openai.ts)), and a benchmark that includes such a router runs in the tab ([`lib/client/local-bench.ts`](lib/client/local-bench.ts)), grading code tasks in a Web Worker with networking removed. Only the finished results, which carry no keys, are posted to `/api/runs`. When a router refuses requests from web pages (CORS), the call is retried through `/api/relay` ([`app/api/relay/route.ts`](app/api/relay/route.ts)), which forwards it to the router and stores and logs nothing; later calls to that router in the same tab use the relay from the start. The relay only forwards `/chat/completions`, `/responses` and `/models` calls from this app's own pages, and in production only to public HTTPS hosts. Set `TEJROUTER_PASSWORD` on a public deployment so it is not an open relay.
 

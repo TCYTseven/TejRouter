@@ -32,7 +32,7 @@ Then:
 1. Branch from `main` and keep each pull request to one change.
 2. Add or update tests next to the code you touched (`*.test.ts`, Vitest). Statistics, graders and suites all have tests; a new formula or grader needs one.
 3. Attach screenshots for UI changes, in both the light and the dark theme.
-4. Never commit an API key, a `.env*` file or anything under `data/` (saved runs and logged traffic).
+4. Never commit an API key, a `.env*` file, anything under `data/` (saved runs and logged traffic), or a routes or tasks file made from real prompts.
 
 Small fixes can go straight to a pull request. For a new router, a new suite or a change to how a number is computed, open an issue first so the approach can be agreed before you write it.
 
