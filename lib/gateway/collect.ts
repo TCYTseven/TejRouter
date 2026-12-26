@@ -1,0 +1,396 @@
+import { parseTasksFile } from "@/lib/bench/custom";
+import { countWords, extractAnswerBlock, extractAnswerLine, gradeWith, normalizeText } from "@/lib/bench/grade-core";
+import type { BenchTask, GraderSpec } from "@/lib/bench/types";
+import { hashString } from "@/lib/stats/rng";
+import type { ChatMessage } from "@/lib/types";
+import type { TrafficRecord } from "./types";
+
+/**
+ * Turns recorded traffic into a tasks file (lib/bench/custom.ts), so the benchmark can run on
+ * your own prompts. The expected answer is what a router replied, so a task is only as right as
+ * that reply, and only replies another router could be expected to match are used: a JSON object,
+ * a number, or a few words. Anything longer would need a judge. Every answer is graded against
+ * the reply it came from before it is kept.
+ */
+
+/** An expected answer, with a grader when the one parseTasksFile would pick does not fit. Spread it into a task. */
+export interface GradeableAnswer {
+  expected: unknown;
+  grader?: "contains" | GraderSpec;
+}
+
+export interface CollectedTask extends GradeableAnswer {
+  /** Made from the messages alone, so the same prompt has the same id in every file. */
+  id: string;
+  category: string;
+  /** `system` and `prompt`, or `messages` when there is more than one system and one user message. */
+  system?: string;
+  prompt?: string;
+  messages?: ChatMessage[];
+}
+
+const WHY = {
+  failed: "the request failed or was cancelled",
+  notRecorded: "the messages were not recorded (that takes serve --record, and messages that are all text)",
+  noReply: "the reply was cut short, or held more than text",
+  notChat: "the conversation does not end with a message from the user",
+  repeat: "the same prompt again, a newer reply was used",
+  empty: "the reply is empty",
+  cutOff: "the reply looks cut off, or is JSON that does not parse",
+  refusal: "the router declined to answer",
+  chat: "the reply is a greeting or a question back",
+  json: "the JSON reply has no short field to compare",
+  fields: "the prompt does not name the fields of the JSON reply, so another router would pick its own",
+  long: "the reply is too long to check without a judge",
+  sentence: "the reply is a sentence, which another router would word differently",
+  formatted: "the reply is code or formatted text",
+  madeUp: "the prompt asks for something made up, such as a title",
+  unclear: "the reply has no single answer the graders can find",
+} as const;
+
+// ---------------------------------------------------------------------------
+// Replies to answers
+// ---------------------------------------------------------------------------
+
+const MAX_ANSWER_WORDS = 8;
+const MAX_ANSWER_CHARS = 120;
+/** Words allowed before a bold answer or after a yes or no, and around a JSON object. */
+const MAX_WORDS_AROUND = 25;
+const MAX_LINE_CHARS = 400;
+const MAX_REPLY_CHARS = 50_000;
+
+const straight = (s: string) => s.replace(/’/g, "'");
+
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** The task as the benchmark will see it. */
+const taskOf = (answer: GradeableAnswer): BenchTask => parseTasksFile(JSON.stringify({ prompt: "?", ...answer })).tasks[0];
+
+/** True when the grader accepts the reply the answer came from, and does not accept just anything. */
+function gradesRight(answer: GradeableAnswer, reply: string): boolean {
+  const task = taskOf(answer);
+  const right = (text: string) => gradeWith(task, text, () => ({ passed: 0, total: 1, failures: [] })).correct;
+  return right(reply) && !right("") && !right("{}");
+}
+
+/** Words in a text. Scripts written without spaces count one per character. */
+const wordsIn = (s: string) => countWords(s.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/gu, " $& "));
+
+/** Lowercase verbs and pronouns, or a sentence opening: "Rome is", "It depends", but not "IT support" or "Life Is Beautiful". */
+const CLAUSE = new RegExp(
+  [
+    String.raw`(?:^|\s)(?:is|are|was|were|has|have|had|does|did|it|you|we|they)(?=[\s,.;:!]|$)`,
+    String.raw`^(?:I|It|You|We|They|There|Here|This|That|Please)\s`,
+    String.raw`n't\b|\w'(?:re|m|ve|ll)\b|\b(?:[Ii]t|[Tt]hat|[Tt]here|[Hh]ere|[Ww]hat|[Hh]e|[Ss]he|[Ll]et)'s\b`,
+  ].join("|"),
+);
+
+/** `ended`: the text had a final stop, now removed. */
+function isSentence(text: string, ended: boolean): boolean {
+  const words = wordsIn(text);
+  return (ended && words >= 4) || (words >= 2 && CLAUSE.test(straight(text)));
+}
+
+const isShort = (s: string) => s.length <= MAX_ANSWER_CHARS && !/[\r\n]/.test(s) && wordsIn(s) <= MAX_ANSWER_WORDS;
+
+/** Fields that hold prose, and a model's own certainty: no two routers write the same. */
+const FREE_TEXT_FIELD = /(?:reason(?:ing)?|rationale|explanation|justification|summary|description|comment|note|thought|analysis)s?$/i;
+const CERTAINTY_FIELD = /confidence|probability|certainty|likelihood/i;
+
+const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+/**
+ * The part of a JSON reply the json grader can fairly compare: numbers, booleans, nulls and
+ * short text in fields that pass `named`, also inside nested objects. Lists are left out
+ * because they must match whole.
+ */
+function comparableFields(o: Record<string, unknown>, named: (key: string) => boolean, depth = 0): Record<string, unknown> {
+  const kept = Object.entries(o).flatMap(([key, v]): [string, unknown][] => {
+    if (!named(key)) return [];
+    if (isObject(v)) {
+      const inner = depth < 8 ? comparableFields(v, named, depth + 1) : {};
+      return hasValue(inner) ? [[key, inner]] : [];
+    }
+    if (v === null || typeof v === "boolean") return [[key, v]];
+    if (typeof v === "number") return Number.isFinite(v) && !CERTAINTY_FIELD.test(key) && !(/score/i.test(key) && !Number.isInteger(v)) ? [[key, v]] : [];
+    if (typeof v !== "string" || FREE_TEXT_FIELD.test(key)) return [];
+    // An empty field and a null both say "not there", and null also matches an empty string.
+    if (!v.trim()) return [[key, null]];
+    return isShort(v) && !isSentence(v.trim().replace(/[.!]$/, ""), /[.!]\s*$/.test(v)) ? [[key, v]] : [];
+  });
+  // fromEntries, unlike assignment, keeps a field named "__proto__".
+  return Object.fromEntries(kept);
+}
+
+const hasValue = (v: unknown): boolean => (isObject(v) ? Object.values(v).some(hasValue) : v !== null);
+
+function parseJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The JSON object or list a reply consists of, allowing one code fence and a little prose around it. */
+function jsonIn(reply: string): object | undefined {
+  const container = (v: unknown) => (v !== null && typeof v === "object" ? v : undefined);
+  const whole = container(parseJson(reply));
+  if (whole) return whole;
+  const fences = [...reply.matchAll(/```[\w-]*([\s\S]*?)```/g)];
+  if (fences.length > 1) return undefined;
+  const body = fences.length ? fences[0][1] : reply;
+  const list = /^\s*\[/.test(body);
+  const start = body.indexOf(list ? "[" : "{");
+  const end = body.lastIndexOf(list ? "]" : "}") + 1;
+  if (start < 0 || /\[\s*$/.test(body.slice(0, start))) return undefined;
+  const around = body.slice(0, start) + body.slice(end) + (fences.length ? reply.replace(fences[0][0], " ") : "");
+  if (wordsIn(around) > MAX_WORDS_AROUND) return undefined;
+  return container(parseJson(body.slice(start, end)));
+}
+
+const DECLINED = /^(?:(?:i'm|i am|we're) (?:sorry|unable|not able)|sorry\b|i (?:can't|cannot|can not|won't)|unable to|as an ai\b)/i;
+const SMALL_TALK = /^(?:hi|hello|hey|sure|thanks|thank you|you're welcome|got it)(?: there)?$/i;
+
+const NUMBER = /^([-−–+]?)\s?[$€£¥₹]?\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s?%?$/;
+
+function numberAnswer(s: string): GradeableAnswer | null {
+  const m = NUMBER.exec(s);
+  if (!m) return null;
+  const digits = m[2].replace(/,/g, "");
+  // "02139" and a 20 digit account number are names, not amounts.
+  if (/^0\d/.test(digits) || digits.replace(".", "").length > 15) return null;
+  const value = (/[-−–]/.test(m[1]) ? -1 : 1) * Number(digits);
+  // The numeric grader allows a millionth, or a billionth of the size: too loose for a phone number or a tiny rate.
+  const size = Math.abs(value);
+  const strict = size >= 1e8 || (size > 0 && size < 1e-3);
+  return { expected: value, ...(strict ? { grader: { kind: "numeric" as const, tolerance: 0, relative: true } } : {}) };
+}
+
+/** Text that must appear in a reply. The grader is named when parseTasksFile would read the text as a number. */
+function textAnswer(expected: string): GradeableAnswer {
+  return taskOf({ expected }).grader.kind === "contains" ? { expected } : { expected, grader: "contains" };
+}
+
+/** Take off list and heading marks, wrapping quotes and markdown, emoji at either end and the final stop. */
+function tidy(line: string): { text: string; ended: boolean } {
+  let text = line.trim().replace(/^(?:[-*•>]|#{1,6})\s+/, "");
+  let ended = false;
+  for (let before = ""; before !== text; ) {
+    before = text;
+    text = text
+      .replace(/^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|\uFE0F|\u200D|\s)+|(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|\uFE0F|\u200D|\s)+$/gu, "")
+      .replace(/^(\*\*|\*|`|"|'|\$\$|\$)(.+)\1$/, (all, mark: string, inner: string) => (inner.includes(mark) ? all : inner))
+      .replace(/^[“«‘]([^“”«»]+)[”»’]$/, "$1")
+      .replace(/^\\boxed\{([^{}]*)\}$/, "$1");
+    if (/[.!。！;]$/.test(text)) {
+      ended = true;
+      text = text.replace(/[.!。！;]+$/, "");
+    }
+  }
+  return { text, ended };
+}
+
+/** The answer in a single line, or why there is none. */
+function answerInLine(line: string): GradeableAnswer | string {
+  if (line.length > MAX_LINE_CHARS) return WHY.long;
+  if (/(?:\.{3}|…|[,:(=–—])$/.test(line)) return WHY.cutOff;
+  const { text, ended } = tidy(
+    line
+      .replace(/^(?:the\s+)?(?:(?:final|correct)\s+)?answer\s+is:?\s+/i, "")
+      .replace(/^[a-z]\s*=\s*/i, "")
+      // "**Sentiment:** Positive", "Total: $45.20". One label only: two make a list of fields.
+      .replace(/^(?!(?:yes|no)\b)(\*\*)?\p{L}[\p{L} ]{0,30}(?:\1:|:\1)\s+(?!.*:\s)/iu, ""),
+  );
+  if (/[?？]$/.test(text) || SMALL_TALK.test(straight(text))) return WHY.chat;
+  const number = numberAnswer(text);
+  if (number) return number;
+  // The letter of a multiple choice option, alone or before the option's text.
+  const letter = /^\(?([A-H])(?:\)(?!.*[A-H]\))(?:\s|$)|$)/.exec(text);
+  if (letter) return { expected: letter[1], grader: { kind: "choice", choices: [..."ABCDEFGH"] } };
+
+  const words = wordsIn(text);
+  if (!words) return WHY.unclear;
+  const yesNo = /^(yes|no)(?:$|[,;:!–—]|\.(?!\s*\d)|\s[–—-])/i.exec(text);
+  if (yesNo && words <= MAX_WORDS_AROUND && !/\b(?:I|you|your|we)\b/i.test(text)) {
+    return /yes/i.test(yesNo[1]) ? { expected: "Yes" } : { expected: "No", grader: { kind: "contains", all: ["No"], none: ["Yes"] } };
+  }
+  // "The capital of France is **Paris**." A single marked span at the end is the answer.
+  const span = /^[^*`]+(?:\*\*([^*`]+)\*\*|`([^*`]+)`)$/.exec(text);
+  if (span && words <= MAX_WORDS_AROUND) return answerInLine(span[1] ?? span[2]);
+  if (!isShort(text)) return WHY.long;
+  if (isSentence(text, ended)) return WHY.sentence;
+  if (/\*\*|[`{}\\|]|^\[|\]\(|\[\d+\]/.test(text)) return WHY.formatted;
+  return textAnswer(text);
+}
+
+/** The answer a reply gives, or why it cannot be used as one. */
+function readReply(full: string, chat?: ChatMessage[]): GradeableAnswer | string {
+  // Some routers put a reasoning model's thinking in the reply.
+  const reply = full.trim().replace(/^<think>[\s\S]*?<\/think>\s*/, "");
+  if (!reply) return WHY.empty;
+  if (reply.length > MAX_REPLY_CHARS) return WHY.long;
+
+  const json = jsonIn(reply);
+  if (json) {
+    if (!isObject(json) || !hasValue(comparableFields(json, () => true))) return WHY.json;
+    // The fields may have come from a schema sent next to the messages, which a tasks file cannot hold.
+    const said = chat && squash(chat.map((m) => m.content).join("\n"));
+    const expected = comparableFields(json, (key) => said === undefined || said.includes(squash(key)));
+    return hasValue(expected) ? { expected } : WHY.fields;
+  }
+  if ((reply.match(/```/g)?.length ?? 0) % 2 || /^(?:\{|<think>)/.test(reply)) return WHY.cutOff;
+  if (DECLINED.test(straight(reply))) return WHY.refusal;
+
+  // "Answer: 42", also after the working: the line the graders look at first.
+  const marked = extractAnswerLine(reply);
+  if (marked) {
+    // One marker, and one line after it: more lines are part of the answer unless a blank line comes first.
+    const block = extractAnswerBlock(reply)!;
+    if (!block.startsWith(marked) || !/^[ \t]*(?:\r?\n[ \t]*\r?\n|$)/.test(block.slice(marked.length))) return WHY.unclear;
+    // extractAnswerLine takes the opening half of "Answer: **42**" off.
+    return answerInLine(marked.replace(/^([^*]+)\*\*(\.?)$/, "$1$2"));
+  }
+  const inner = /^```[\w-]*\n([\s\S]*?)\n?```$/.exec(reply)?.[1].trim() ?? reply;
+  if (/[\r\n]/.test(inner)) return inner === reply ? WHY.long : WHY.formatted;
+  return answerInLine(inner);
+}
+
+const ASKS_TO_INVENT =
+  /\b(?:write|generate|create|provide|suggest|propose|draft|invent|brainstorm|think of|come up with)\b[^.?!\n]{0,60}\b(?:titles?|headlines?|slogans?|taglines?|captions?|subject lines?|(?<!\bthe )names?)\b/i;
+
+/**
+ * Asks for a short text to be made up, as chat apps do to title a conversation. The reply is
+ * easy to compare, but no other router would write the same one. Instructions sit at either
+ * end of a long message, so what is between them is not searched.
+ */
+const asksToInvent = (chat: ChatMessage[]) =>
+  chat.some((m, i) => (m.role === "system" || i === chat.length - 1) && [m.content.slice(0, 300), m.content.slice(-300)].some((s) => ASKS_TO_INVENT.test(s)));
+
+function answerOrReason(reply: string, chat?: ChatMessage[]): GradeableAnswer | string {
+  const answer = readReply(reply, chat);
+  if (typeof answer === "string") return answer;
+  if (chat && typeof answer.expected === "string" && asksToInvent(chat)) return WHY.madeUp;
+  return gradesRight(answer, reply) ? answer : WHY.unclear;
+}
+
+/**
+ * The expected answer to take from a reply, or null when it cannot be checked without a judge.
+ * The benchmark's graders accept the reply itself for whatever this returns. Pass the messages
+ * it replies to where they are known: some replies only make a fair test with certain prompts.
+ */
+export function gradeableAnswer(reply: string, chat?: ChatMessage[]): GradeableAnswer | null {
+  const answer = answerOrReason(reply, chat);
+  return typeof answer === "string" ? null : answer;
+}
+
+// ---------------------------------------------------------------------------
+// Records to tasks
+// ---------------------------------------------------------------------------
+
+/** Whether a tasks file can ask this conversation again. */
+function canAskAgain(chat: ChatMessage[]): boolean {
+  const last = chat[chat.length - 1];
+  return chat.every((m) => ["system", "user", "assistant"].includes(m?.role) && typeof m.content === "string") && last?.role === "user" && !!last.content.trim();
+}
+
+function promptFields(messages: ChatMessage[]): Pick<CollectedTask, "system" | "prompt" | "messages"> {
+  const [first, second] = messages;
+  if (messages.length === 1) return { prompt: first.content };
+  if (messages.length === 2 && first.role === "system" && first.content.trim()) return { system: first.content, prompt: second.content };
+  return { messages };
+}
+
+interface Candidate {
+  task: CollectedTask;
+  reply: string;
+}
+
+/**
+ * "spam" also appears in "not spam", so the contains grader would accept the opposite label.
+ * When the log shows both are labels, a reply with the negated one is not accepted.
+ */
+function tellApartFromNegations(candidates: Candidate[]): void {
+  const negations = new Map<string, Set<string>>();
+  for (const { task } of candidates) {
+    const m = typeof task.expected === "string" ? /^(?:not|non|no)[\s_-]+(.+)$/.exec(normalizeText(task.expected)) : null;
+    if (m) negations.set(m[1], (negations.get(m[1]) ?? new Set()).add(m[0]));
+  }
+  for (const { task, reply } of candidates) {
+    const none = typeof task.expected === "string" && !task.grader ? negations.get(normalizeText(task.expected)) : undefined;
+    if (!none) continue;
+    const grader: GraderSpec = { kind: "contains", all: [task.expected as string], none: [...none] };
+    if (gradesRight({ expected: task.expected, grader }, reply)) task.grader = grader;
+  }
+}
+
+function idFor(chat: string, taken: Set<string>): string {
+  // Two salted 32-bit hashes: one alone would clash about once in 100,000 prompts.
+  const base = `log-${[chat, `chat ${chat}`].map((s) => hashString(s).toString(36).padStart(7, "0")).join("")}`;
+  let id = base;
+  for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+  return id;
+}
+
+/** Up to `limit` candidates, taking turns between kinds so a rare kind is not crowded out. Keeps their order. */
+function spread(candidates: Candidate[], limit: number): Candidate[] {
+  const byKind = new Map<string, Candidate[]>();
+  for (const c of candidates) {
+    const group = byKind.get(c.task.category);
+    if (group) group.push(c);
+    else byKind.set(c.task.category, [c]);
+  }
+  const chosen = new Set<Candidate>();
+  for (let round = 0; chosen.size < limit && chosen.size < candidates.length; round++) {
+    for (const group of byKind.values()) if (chosen.size < limit && round < group.length) chosen.add(group[round]);
+  }
+  return candidates.filter((c) => chosen.has(c));
+}
+
+/**
+ * Tasks from recorded traffic, newest first, at most `limit` (default 50) spread over the kinds.
+ * One per prompt, with the newest reply that can be checked. Every record that gave no task is
+ * counted in `skipped` under one plain reason, most common first.
+ */
+export function collectTasks(records: TrafficRecord[], opts: { limit?: number } = {}): { tasks: CollectedTask[]; skipped: { reason: string; count: number }[] } {
+  const { limit = 50 } = opts;
+  const counts = new Map<string, number>();
+  const skip = (reason: string, n = 1) => n > 0 && counts.set(reason, (counts.get(reason) ?? 0) + n);
+
+  const candidates: Candidate[] = [];
+  const prompts = new Set<string>();
+  const ids = new Set<string>();
+  // Reversed before the stable sort, so of two records at the same time the later one counts as newer.
+  for (const r of [...records].reverse().sort((a, b) => b.at - a.at)) {
+    if (!r.ok || r.cancelled) {
+      skip(WHY.failed);
+      continue;
+    }
+    if (!Array.isArray(r.messages) || typeof r.reply !== "string") {
+      skip(Array.isArray(r.messages) ? WHY.noReply : WHY.notRecorded);
+      continue;
+    }
+    const chat = r.messages;
+    const key = JSON.stringify(chat);
+    const answer = !canAskAgain(chat) ? WHY.notChat : prompts.has(key) ? WHY.repeat : answerOrReason(r.reply, chat);
+    if (typeof answer === "string") {
+      skip(answer);
+      continue;
+    }
+    prompts.add(key);
+    const id = idFor(key, ids);
+    ids.add(id);
+    candidates.push({ task: { id, category: r.kind?.trim() || "unsorted", ...promptFields(chat), ...answer }, reply: r.reply });
+  }
+
+  tellApartFromNegations(candidates);
+  const chosen = spread(candidates, limit);
+  skip(`over the limit of ${limit} tasks`, candidates.length - chosen.length);
+  return {
+    tasks: chosen.map((c) => c.task),
+    skipped: [...counts].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
+  };
+}
+
+/** A tasks file: one task per line. */
+export const toJsonl = (tasks: CollectedTask[]): string => tasks.map((t) => `${JSON.stringify(t)}\n`).join("");

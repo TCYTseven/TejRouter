@@ -1,0 +1,332 @@
+import { describe, expect, it } from "vitest";
+import { parseTasksFile } from "@/lib/bench/custom";
+import { grade } from "@/lib/bench/graders";
+import { mulberry32, randInt } from "@/lib/stats/rng";
+import type { ChatMessage } from "@/lib/types";
+import { collectTasks, gradeableAnswer, toJsonl } from "./collect";
+import type { TrafficRecord } from "./types";
+
+let n = 0;
+function record(prompt: string | ChatMessage[], reply: string | undefined, over: Partial<TrafficRecord> = {}): TrafficRecord {
+  n++;
+  return {
+    id: `r${n}`,
+    at: n,
+    asked: "auto",
+    kind: "facts",
+    reason: "recognised",
+    target: "openrouter=openai/gpt-4o-mini",
+    servedModel: "openai/gpt-4o-mini",
+    ok: true,
+    status: 200,
+    stream: false,
+    latencyMs: 900,
+    firstTokenMs: null,
+    promptTokens: 10,
+    completionTokens: 5,
+    costUsd: 0.001,
+    costSource: "reported",
+    failed: [],
+    messages: typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt,
+    reply,
+    ...over,
+  };
+}
+
+const expected = (reply: string) => gradeableAnswer(reply)?.expected;
+/** Does the answer taken from one reply accept another reply? */
+const accepts = (from: string, reply: string) => {
+  const answer = gradeableAnswer(from);
+  if (!answer) throw new Error(`nothing taken from ${from}`);
+  return grade(parseTasksFile(JSON.stringify({ prompt: "?", ...answer })).tasks[0], reply).correct;
+};
+const reasons = (records: TrafficRecord[], limit?: number) => Object.fromEntries(collectTasks(records, { limit }).skipped.map((s) => [s.reason, s.count]));
+
+describe("gradeableAnswer", () => {
+  it("reads short answers, without the dressing around them", () => {
+    for (const reply of ["Paris", "Paris.", "**Paris**", "**Paris.**", '"Paris"', "“Paris”", "- Paris", "Paris 🇫🇷", "City: Paris", "**City:** Paris", "Answer: Paris", "**Answer:** Paris", "Answer: **Paris**.", "The answer is Paris.", "The capital of France is **Paris**.", "```\nParis\n```", "<think>\nFrance, so Lyon? No.\n</think>\n\nParis"]) {
+      expect([reply, gradeableAnswer(reply)]).toEqual([reply, { expected: "Paris" }]);
+    }
+  });
+
+  it("reads numbers as numbers", () => {
+    const cases: [string, number][] = [["42", 42], ["42.", 42], ["$1,234.50", 1234.5], ["Total: $45.20", 45.2], ["€1,200", 1200], ["−5", -5], ["42%", 42], [".5", 0.5], ["0", 0], ["x = 5", 5], ["\\boxed{42}", 42], ["The total is **$1,234.50**.", 1234.5], ["40 + 2 = 42, so:\n\nAnswer: 42", 42]];
+    for (const [reply, value] of cases) expect([reply, gradeableAnswer(reply)]).toEqual([reply, { expected: value }]);
+  });
+
+  it("does not mistake codes and dates for amounts", () => {
+    expect(gradeableAnswer("02139")).toEqual({ expected: "02139", grader: "contains" });
+    expect(gradeableAnswer("12345678901234567890")).toEqual({ expected: "12345678901234567890", grader: "contains" });
+    expect(gradeableAnswer("12,34")).toEqual({ expected: "12,34", grader: "contains" });
+    expect(expected("2024-03-05")).toBe("2024-03-05");
+    expect(expected("3/4")).toBe("3/4");
+    // The default tolerance would take a phone number that is off by one, or any rate this small.
+    expect([accepts("5551234567", "Call 5,551,234,567"), accepts("5551234567", "5551234568")]).toEqual([true, false]);
+    expect([accepts("0.00012", "0.00012"), accepts("0.00012", "0.000121")]).toEqual([true, false]);
+  });
+
+  it("takes yes or no from a reply that explains itself, and tells them apart", () => {
+    expect([expected("Yes"), expected("Yes, 17 is prime."), expected("✅ yes"), expected("No, it is not allowed.")]).toEqual(["Yes", "Yes", "Yes", "No"]);
+    expect(accepts("No.", "Yes, there is no limit.")).toBe(false);
+    expect(accepts("Yes.", "No, never.")).toBe(false);
+    expect(expected("No. 10 Downing Street")).toBe("No. 10 Downing Street");
+    expect(expected("Yes, I can help with that!")).toBeUndefined();
+  });
+
+  it("reads the letter of a multiple choice answer", () => {
+    for (const reply of ["B", "(B)", "B) 42", "Answer: B", "The answer is **B**."]) expect([reply, expected(reply)]).toEqual([reply, "B"]);
+    expect([accepts("B", "The answer is B"), accepts("B", "Both A and B fit, so C.")]).toEqual([true, false]);
+  });
+
+  it("keeps the fields of a JSON reply that another router could match", () => {
+    const reply = JSON.stringify({
+      name: "Ana Silva",
+      age: 31,
+      member: true,
+      phone: null,
+      fax: "",
+      address: { city: "Porto", note: "Second floor", geo: { lat: 41.1 } },
+      sentiment: "negative",
+      confidence: 0.97,
+      relevance_score: 0.4,
+      final_score: 3,
+      topics: ["late delivery", "refund"],
+      reason: "Late parcel",
+      reply: "We are sorry that your parcel arrived late.",
+    });
+    const want = { name: "Ana Silva", age: 31, member: true, phone: null, fax: null, address: { city: "Porto", geo: { lat: 41.1 } }, sentiment: "negative", final_score: 3 };
+    for (const r of [reply, `\`\`\`json\n${reply}\n\`\`\``, `Here is the JSON you asked for:\n\n\`\`\`json\n${reply}\n\`\`\`\nLet me know if it helps!`, `Result: ${reply}`]) expect(gradeableAnswer(r)).toEqual({ expected: want });
+    expect(accepts(reply, JSON.stringify({ ...JSON.parse(reply), confidence: 0.8, reason: "The parcel was late", topics: [] }))).toBe(true);
+    expect(accepts(reply, JSON.stringify({ ...JSON.parse(reply), address: { city: "Lisbon", geo: { lat: 41.1 } } }))).toBe(false);
+  });
+
+  it("keeps a JSON field called __proto__", () => {
+    const answer = gradeableAnswer('{"__proto__": "x", "constructor": 2}')!;
+    expect(JSON.stringify(answer.expected)).toBe('{"__proto__":"x","constructor":2}');
+    expect(accepts('{"__proto__": "x"}', '{"__proto__": "y"}')).toBe(false);
+  });
+
+  it("returns null for JSON with nothing to compare", () => {
+    for (const reply of ["{}", '{"summary": "Fine"}', '{"a": null, "b": {"c": null}}', "[1, 2, 3]", '[{"a": 1}, {"a": 2}]', 'Result: [{"a": 1}]', '{"a": 1}\n{"a": 2}', '{"a": 1, "b": "cut o', '```json\n{"a": 1', '{"a": 1e999}']) {
+      expect([reply, gradeableAnswer(reply)]).toEqual([reply, null]);
+    }
+  });
+
+  it("does not take an example inside a longer explanation for the answer", () => {
+    const talk = "First install the package and then open the settings file in your editor of choice. After that you need to add these lines at the top of the file, save it, and restart:";
+    expect(gradeableAnswer(`${talk}\n\n\`\`\`json\n{"port": 3000}\n\`\`\``)).toBeNull();
+    expect(gradeableAnswer('```json\n{"a": 1}\n```\nor\n```json\n{"a": 2}\n```')).toBeNull();
+  });
+
+  it("returns null for replies that need a judge or are not answers", () => {
+    const replies = [
+      "", "   \n ", "...", "👍", "<think>Hmm</think>",
+      "The capital of France is Paris.", "It’s Paris", "La capital de Francia es París.", "法国的首都是巴黎。",
+      "I'm sorry, but I can't help with that.", "I can’t assist with that request.", "Sorry, no.",
+      "Hello! How can I help you today?", "Hi there!", "Which file do you mean?",
+      "The capital of France is", "Paris...", "Paris,", "```\nParis",
+      "Paris[1]", "[link](https://example.com)", "| a | b |", "```python\na = 1\nb = 2\n```",
+      "Q: one?\nAnswer: a\nQ: two?\nAnswer: b", "Answer: red\norange\nyellow", "Answer:\n- red\n- orange",
+      "Paris is the capital and most populous city of France, on the river Seine", "Paris\nLyon",
+    ];
+    for (const reply of replies) expect([reply, gradeableAnswer(reply)]).toEqual([reply, null]);
+  });
+
+  it("keeps names that only look like sentences", () => {
+    for (const reply of ["IT support", "World War I", "Life Is Beautiful", "The Lord of the Rings", "St. Paul's Cathedral", "10:30 am", "123 Main Street, Springfield, IL 62704", "アメリカ合衆国", "git reset --hard HEAD~1", "__init__"]) {
+      expect(gradeableAnswer(reply)).toEqual({ expected: reply });
+    }
+  });
+
+  it("is quick on very large and hostile replies", () => {
+    const big = 5_000_000;
+    const replies = ["x".repeat(big), `a${" ".repeat(big)}b`, `a${" ".repeat(49_000)}b`, `{"a":"${"x".repeat(big)}"}`, `${'{"a":'.repeat(8_000)}1${"}".repeat(8_000)}`, "{".repeat(49_000), "`".repeat(49_999), "*".repeat(49_000), `Answer: ${"🙂 ".repeat(15_000)}x`, ",".repeat(49_000)];
+    const started = performance.now();
+    for (const r of replies) expect(gradeableAnswer(r)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+});
+
+describe("collectTasks", () => {
+  it("writes system and prompt, and keeps messages for longer conversations", () => {
+    const chat: ChatMessage[] = [
+      { role: "system", content: "Be brief." },
+      { role: "user", content: "Capital of France?" },
+      { role: "assistant", content: "Paris" },
+      { role: "user", content: "And of Spain?" },
+    ];
+    const { tasks } = collectTasks([
+      record(chat, "Madrid."),
+      record([{ role: "system", content: "Be brief.\n" }, { role: "user", content: " 6 x 7? " }], "42", { kind: "math" }),
+      record("Is 7 prime?", "Yes", { kind: null }),
+    ]);
+    expect(tasks).toEqual([
+      { id: expect.any(String), category: "unsorted", prompt: "Is 7 prime?", expected: "Yes" },
+      { id: expect.any(String), category: "math", system: "Be brief.\n", prompt: " 6 x 7? ", expected: 42 },
+      { id: expect.any(String), category: "facts", messages: chat, expected: "Madrid" },
+    ]);
+  });
+
+  it("counts every record it leaves out under one reason", () => {
+    const { ok, ...rest } = record("a", "Paris");
+    const records = [
+      { ...rest, ok },
+      record("b", "Paris", { ok: false }),
+      record("c", "Paris", { cancelled: true }),
+      record("d", undefined),
+      record("e", "Paris", { messages: undefined }),
+      record([{ role: "user", content: "f" }, { role: "assistant", content: "{" }], '"a": 1}'),
+      record([], "Paris"),
+      record([{ role: "tool" as "user", content: "g" }], "Paris"),
+      record("h", ""),
+      record("i", "word ".repeat(50)),
+    ];
+    const { tasks, skipped } = collectTasks(records);
+    expect(tasks).toHaveLength(1);
+    expect(tasks.length + skipped.reduce((s, x) => s + x.count, 0)).toBe(records.length);
+    expect(skipped.map((s) => s.count)).toEqual([3, 2, 1, 1, 1, 1]);
+  });
+
+  it("uses the newest reply that can be checked for a prompt asked more than once", () => {
+    const records = [record("Capital of Australia?", "Sydney"), record("Capital of Australia?", "Canberra"), record("Capital of Australia?", "I'm sorry, but I can't help with that.")];
+    const { tasks, skipped } = collectTasks([records[1], records[2], records[0]]);
+    expect(tasks.map((t) => t.expected)).toEqual(["Canberra"]);
+    expect(skipped.map((s) => s.count)).toEqual([1, 1]);
+  });
+
+  it("gives a prompt the same id whatever else is in the log, and different prompts different ids", () => {
+    const id = collectTasks([record("What is 2+2?", "4", { kind: "math" })]).tasks[0].id;
+    expect(collectTasks([record("other", "5"), record("What is 2+2?", "Four", { kind: null }), record("more", "6")]).tasks[1].id).toBe(id);
+    expect(id).toMatch(/^log-[a-z0-9]{14}$/);
+    const asSystem = collectTasks([record([{ role: "system", content: "Be brief." }, { role: "user", content: "What is 2+2?" }], "4")]).tasks[0].id;
+    expect(asSystem).not.toBe(id);
+    const many = collectTasks(Array.from({ length: 5000 }, (_, i) => record(`Question ${i}`, String(i))), { limit: Infinity }).tasks;
+    expect(new Set(many.map((t) => t.id)).size).toBe(5000);
+  });
+
+  it("spreads the limit over the kinds and takes the newest of each", () => {
+    const records = [
+      ...Array.from({ length: 30 }, (_, i) => record(`common ${i}`, String(i), { kind: "common" })),
+      record("rare 1", "1", { kind: "__proto__" }),
+      record("rare 2", "2", { kind: "constructor" }),
+      ...Array.from({ length: 30 }, (_, i) => record(`other ${i}`, String(i), { kind: "other" })),
+    ];
+    const { tasks, skipped } = collectTasks(records, { limit: 10 });
+    const of = (kind: string) => tasks.filter((t) => t.category === kind).map((t) => t.expected);
+    expect([of("common"), of("other"), of("__proto__"), of("constructor")]).toEqual([[29, 28, 27, 26], [29, 28, 27, 26], [1], [2]]);
+    expect(skipped).toEqual([{ reason: "over the limit of 10 tasks", count: 52 }]);
+    expect(collectTasks(records).tasks).toHaveLength(50);
+    expect(collectTasks(records, { limit: 0 }).tasks).toEqual([]);
+  });
+
+  it("does not accept a negated label for the plain one once the log shows both", () => {
+    const { tasks } = collectTasks([record("mail 1", "spam"), record("mail 2", "not_spam"), record("mail 3", "Spam."), record("mail 4", "billing")]);
+    const suite = parseTasksFile(toJsonl(tasks)).tasks;
+    const verdicts = suite.map((t) => [grade(t, "Spam").correct, grade(t, "not_spam").correct]);
+    expect(tasks.map((t) => t.expected)).toEqual(["billing", "Spam", "not_spam", "spam"]);
+    expect(verdicts).toEqual([[false, false], [true, false], [false, true], [true, false]]);
+    expect(tasks[0].grader).toBeUndefined();
+  });
+
+  it("leaves out short texts that were made up, but not names that were looked up", () => {
+    expect(reasons([record(`Generate a concise title for this chat:\n${"bla ".repeat(200)}`, "Quarterly Sales Report")])).toEqual({ "the prompt asks for something made up, such as a title": 1 });
+    expect(collectTasks([record("Provide the name of the author of Emma.", "Jane Austen")]).tasks).toHaveLength(1);
+    expect(collectTasks([record("Create a JSON object with the name and age.", '{"name": "Ana", "age": 3}')]).tasks).toHaveLength(1);
+  });
+});
+
+describe("fields of a JSON reply", () => {
+  const chat = (content: string): ChatMessage[] => [{ role: "user", content }];
+  const reply = '{"full_name": "Ana Silva", "age": 31, "extra": "x"}';
+
+  it("keeps only the fields the prompt names", () => {
+    expect(gradeableAnswer(reply, chat("Return JSON with the Full Name and AGE."))).toEqual({ expected: { full_name: "Ana Silva", age: 31 } });
+    expect(gradeableAnswer(reply)).toEqual({ expected: JSON.parse(reply) });
+  });
+
+  it("leaves out replies shaped by a schema that is not in the messages", () => {
+    expect(reasons([record("Ana Silva (31) called.", reply)])).toEqual({ "the prompt does not name the fields of the JSON reply, so another router would pick its own": 1 });
+  });
+});
+
+describe("round trip through the tasks file and the graders", () => {
+  const CORES = [
+    "Paris", "42", "-17", "$1,234.50", "3.5%", "0.0004", "1999", "007", "18005551234", "98765432109876543210", "Yes", "no", "True", "B", "(C)", "not spam", "São Paulo", "東京", "Größe 42", "O'Brien & Sons", "C++", "a.b*c?", "10:30 am", "2024-03-05", "1/2", "12,34",
+    "New York City", "Washington, D.C.", "snake_case_name", "/usr/local/bin", "user@example.com", "https://example.com/?q=1&r=2", "100 km/h", "x > 5", "<b>bold</b>", "E = mc^2", "\\frac{1}{2}", "Line\u2028separator", "tab\there", "\ud800 lone", "Answer", "answer is 5", "Yes and no", "No, yes",
+    '{"a": 1}', '{"name": "Ana", "tags": ["x"], "n": {"m": 2.50, "k": null}, "s": "30"}', '{"a b": "x", "a.b": 2, "": 0}', '{"q": "say \\"hi\\" {x} ```"}', '{"d": -0, "e": 1e21, "t": "TRUE", "u": "Unknown", "v": "ﬁ"}', '{\n  "ok": false\n}', "{}", "[]", "null", "", " ", "I'm sorry, I can't.", "The cat sat on the mat.", "word ".repeat(40),
+  ];
+  const WRAPS: ((s: string) => string)[] = [
+    (s) => s,
+    (s) => `${s}.`,
+    (s) => `  ${s}\n\n`,
+    (s) => `**${s}**`,
+    (s) => `**${s}.**`,
+    (s) => `"${s}"`,
+    (s) => `\`${s}\``,
+    (s) => `\`\`\`\n${s}\n\`\`\``,
+    (s) => `\`\`\`json\n${s}\n\`\`\`\nHope this helps!`,
+    (s) => `Answer: ${s}`,
+    (s) => `Let me think. 3 + 4 = 7.\n\n**Final answer:** ${s}`,
+    (s) => `Answer: **${s}**\n\nThat follows from 1 and 2.`,
+    (s) => `The answer is ${s}.`,
+    (s) => `The result for 2024 is **${s}**.`,
+    (s) => `Result: ${s}`,
+    (s) => `**Result:** ${s} 🎉`,
+    (s) => `Yes, ${s}`,
+    (s) => `No, ${s}!`,
+    (s) => `- ${s}`,
+    (s) => `<think>\n1 or 2? Yes.\n</think>\n${s}`,
+    (s) => `${s}\n${s}`,
+    (s) => `${s} [1]`,
+    (s) => s.slice(0, Math.ceil(s.length / 2)),
+    (s) => `${s}\r\n`,
+  ];
+
+  /** Collects each reply, writes the file, reads it back and grades the reply with what came out. */
+  function check(replies: string[]): number {
+    const system = { role: "system" as const, content: "Line one\nline \u2028 two" };
+    const records = replies.map((reply, i) => {
+      const user = { role: "user" as const, content: `#${i} "quoted"\n// not a comment\n${reply}` };
+      return record([[user], [system, user], [user, { role: "assistant" as const, content: "Go on" }, user]][i % 3], reply, { kind: ["__proto__", " spaced  out ", "", "facturación\n🧾", null][i % 5] });
+    });
+    const { tasks, skipped } = collectTasks(records, { limit: Infinity });
+    expect(tasks.length + skipped.reduce((s, x) => s + x.count, 0)).toBe(records.length);
+    if (!tasks.length) return 0;
+    const suite = parseTasksFile(toJsonl(tasks)).tasks;
+    expect(suite).toHaveLength(tasks.length);
+    const byChat = new Map(records.map((r) => [JSON.stringify(r.messages), r]));
+    for (const [i, task] of suite.entries()) {
+      const r = byChat.get(JSON.stringify(task.messages))!;
+      expect(task.id).toBe(`custom/${tasks[i].id}`);
+      expect(task.category).toBe(r.kind?.trim() || "unsorted");
+      expect([r.reply, task.grader, grade(task, r.reply!).correct]).toEqual([r.reply, task.grader, true]);
+      expect([r.reply, grade(task, "").correct, grade(task, "{}").correct]).toEqual([r.reply, false, false]);
+    }
+    return tasks.length;
+  }
+
+  it("grades the reply each task came from as correct, for every answer in every wrapping", () => {
+    const replies = CORES.flatMap((c) => WRAPS.map((w) => w(c)));
+    expect(check(replies)).toBeGreaterThan(replies.length / 2);
+  });
+
+  it("holds for replies put together at random", () => {
+    const rand = mulberry32(7);
+    const pick = <T>(xs: T[]) => xs[randInt(rand, xs.length)];
+    const joins = [" ", ", ", ". ", ": ", "\n", " = ", " **", "`", "", "\n\nAnswer: ", " is "];
+    const replies = Array.from({ length: 4000 }, () => {
+      let s = pick(CORES);
+      for (let k = randInt(rand, 3); k > 0; k--) s += pick(joins) + pick(CORES);
+      return pick(WRAPS)(pick(WRAPS)(s));
+    });
+    expect(check(replies)).toBeGreaterThan(500);
+  });
+
+  it("accepts the same answer worded another way and rejects a different one", () => {
+    const answers = ["Paris", "42", "$1,234.50", "007", "18005551234", "B", "São Paulo", "東京", "New York City", "https://example.com/?q=1", '{"a": 1, "b": "x"}', '{"a": 2, "b": "x"}'];
+    const wordings: ((s: string) => string)[] = [(s) => s, (s) => `Answer: ${s}`, (s) => `**${s}**`, (s) => `I worked it out.\n\nThe answer is: ${s}`, (s) => `\`\`\`\n${s}\n\`\`\``];
+    for (const a of answers)
+      for (const from of wordings.slice(0, 3))
+        for (const b of answers) for (const w of wordings) expect([from(a), w(b), accepts(from(a), w(b))]).toEqual([from(a), w(b), a === b]);
+  });
+});
