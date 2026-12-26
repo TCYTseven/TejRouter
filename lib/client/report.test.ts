@@ -64,7 +64,14 @@ describe("learnInBrowser and analyzeInBrowser", () => {
   it("keeps the message and the name of a LearnError across the worker", async () => {
     vi.stubGlobal("Worker", InlineWorker);
     const { learnInBrowser } = await import("./report");
-    await expect(learnInBrowser(alone, "cost")).rejects.toMatchObject({ name: "LearnError", message: expect.stringMatching(/at least two targets/) });
+    let message = "";
+    try {
+      learnRoutes(alone, { prefer: "cost" });
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).not.toBe("");
+    await expect(learnInBrowser(alone, "cost")).rejects.toMatchObject({ name: "LearnError", message });
   });
 
   it("still analyzes in the worker, next to a learning job", async () => {

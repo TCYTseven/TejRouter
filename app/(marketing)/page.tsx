@@ -30,7 +30,12 @@ const STEPS = [
 
 const NPX = `npx github:${REPO_URL.replace("https://github.com/", "")}`;
 const WORK = [
-  { cmd: `${NPX} bench --tasks prompts.jsonl`, note: "# measure on your own prompts" },
+  // Two pinned models, so that there is something to choose between with a single key.
+  {
+    cmd: `${NPX} bench --tasks prompts.jsonl \\
+  --routers openrouter=openai/gpt-4o-mini,openrouter=anthropic/claude-sonnet-4.5`,
+    note: "# measure on your own prompts",
+  },
   { cmd: `${NPX} learn`, note: "# write tejrouter.routes.json" },
   { cmd: `${NPX} serve`, note: "# http://localhost:4141/v1" },
 ];
@@ -170,6 +175,11 @@ export default async function LandingPage() {
               and asks for the model <code className="font-mono text-[13px] text-fg">tejrouter/auto</code>. If a router fails, the next one
               is tried.
             </p>
+            <p className="mt-3 text-[15px] leading-relaxed text-fg-muted">
+              <code className="font-mono text-[13px] text-fg">prompts.jsonl</code> is your own file: one prompt, the answer you expect and
+              a category such as &ldquo;support&rdquo; or &ldquo;sql&rdquo; per line, at least 10 of them and better 50 or more. The
+              example compares two models with one OpenRouter key; swap in any routers and models you have keys for.
+            </p>
           </Reveal>
           <Commands lines={WORK} />
         </section>
@@ -215,11 +225,11 @@ export default async function LandingPage() {
 function Commands({ lines }: { lines: { cmd: string; note?: string }[] }) {
   return (
     <Reveal className="mt-6 flex items-start gap-2 rounded-xl border border-border bg-surface py-3 pr-3 pl-5">
-      {/* Phones wrap long commands and put the note below; wider screens keep one line each. */}
-      <pre className="min-w-0 flex-1 overflow-x-auto py-1 font-mono text-[13px] leading-7 text-fg max-sm:space-y-2 max-sm:leading-6 max-sm:[overflow-wrap:anywhere] max-sm:whitespace-pre-wrap">
+      {/* Narrow screens wrap long commands and put the note below; wide ones have room for both on one line. */}
+      <pre className="min-w-0 flex-1 overflow-x-auto py-1 font-mono text-[13px] leading-7 text-fg max-lg:space-y-2 max-lg:leading-6 max-lg:[overflow-wrap:anywhere] max-lg:whitespace-pre-wrap">
         {lines.map((l) => (
           <code key={l.cmd} className="block">
-            {l.cmd} {l.note ? <span className="text-fg-muted max-sm:block sm:ml-4">{l.note}</span> : null}
+            {l.cmd} {l.note ? <span className="text-fg-muted max-lg:block lg:ml-4">{l.note}</span> : null}
           </code>
         ))}
       </pre>
