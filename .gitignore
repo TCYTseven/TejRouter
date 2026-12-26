@@ -40,8 +40,12 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# benchmark runs (lib/bench/store.ts)
+# benchmark runs and logged traffic (lib/bench/store.ts, lib/gateway/log.ts)
 /data/
+
+# written by `tejrouter learn` and `tejrouter collect`; they hold text from real prompts
+/tejrouter.routes.json
+/traffic.jsonl
 
 # written by AI coding tools; not part of the project
 /AGENTS.md
